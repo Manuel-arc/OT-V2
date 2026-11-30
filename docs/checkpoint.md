@@ -1,0 +1,276 @@
+# OT-V2 — Checkpoint da fila e recuperação de módulos
+
+## 1. Estado e fonte de confirmação
+
+**Data da evidência fornecida:** 2026-11-23.
+
+**Estado técnico:** integração da fila e recuperação Modbus no worker implementada e aprovada no âmbito da regressão abaixo.
+
+**Estado do checkpoint Git:** pendente de revisão do diff, atualização dos documentos de retoma e confirmação do commit pelo operador.
+
+Este documento baseia-se no código exportado, nas alterações entregues nesta conversa e nos outputs de execução fornecidos pelo operador. A regressão foi executada na instalação do operador, não no ambiente isolado do assistente. O fuso horário dos logs de terminal não foi confirmado.
+
+Resultado final fornecido:
+
+```text
+Ran 71 tests in 0.014s
+OK
+REGRESSÃO EXECUTADA SEM ERROS
+```
+
+Foram aprovados 71 testes unitários Modbus e 21 validadores, executados sequencialmente. Os validadores comunicaram a limpeza das análises temporárias; o teste global final confirmou filas sem trabalho antes da sua própria limpeza.
+
+Não é uma declaração de prontidão para produção, de ausência de defeitos ou de recuperação em todos os cenários.
+
+## 2. Objetivo concluído neste âmbito
+
+Consumir e recuperar módulos Modbus independentemente de novas ingestões, sem voltar a executar TShark ou a importar pacotes para repetir apenas o módulo.
+
+Não foi acrescentada uma função Modbus nem uma página frontend. Não foi necessária uma nova migração neste conjunto de alterações.
+
+A antiga indicação de que a recuperação de módulos ainda não estava ligada ao worker fica ultrapassada por este checkpoint. Os limites de validação da secção 8 continuam aplicáveis.
+
+## 3. Componentes e fluxo atual
+
+### backend/worker.py
+
+- `run_modbus_analysis()` usa `from_queue=True` e encaminha `MODULE_MAX_ATTEMPTS` ao runner.
+- Propaga o resultado booleano do runner e regista/propaga exceções.
+- `process_ingestion_job()` trata apenas extração e ingestão; deixou de executar Modbus imediatamente.
+- `ingest()` continua a confirmar resumos, detalhes, análise completed e módulo queued na mesma transação.
+- `process_module_queue()` delega no consumidor persistente.
+- `process_modules_once()` usa uma ligação própria durante a passagem dos módulos.
+- `main()` delega no coordenador para tentar as duas filas.
+- O UPDATE de falha da ingestão exige token correspondente, estado processing e lease ainda válida. Uma tentativa expirada não pode tornar terminal a análise antes de esta ser recuperada.
+
+### backend/worker_scheduler.py
+
+- `WorkerScheduler` começa pelos módulos e alterna a prioridade nas passagens seguintes.
+- Cada passagem chama cada processador no máximo uma vez, sequencialmente.
+- Uma exceção normal numa fila não impede que a outra seja tentada nessa passagem.
+- `WorkerPassFailed` agrega as falhas depois dessas tentativas e indica se houve progresso.
+- KeyboardInterrupt e SystemExit não são intercetados pelo coordenador.
+- Não limita a duração de uma tarefa; a alternância não é uma garantia de latência sob qualquer carga.
+
+### backend/worker_module_queue.py
+
+- `ModuleQueueConsumer` recupera apenas o tipo conhecido `modbus`.
+- Executa apenas módulos queued com versão compatível, ciclo presente, atraso cumprido e tentativas de ciclo abaixo do limite.
+- Seleciona sem adquirir row locks; a reserva continua a pertencer ao runner.
+- Conclui no máximo uma execução por passagem, podendo examinar vários candidatos recusados dentro do lote.
+- Mantém rotação por UUID na seleção de módulos queued. Não é FIFO.
+- Mantém uma instância de `ModuleRecoveryCursor` para a recuperação entre lotes.
+- Regista diagnósticos agregados de tipos desconhecidos, versões incompatíveis e outros estados não executáveis.
+- Não atualiza automaticamente versões, não cria ciclos para registos antigos e não executa tipos desconhecidos.
+- O retorno True significa recuperação de registos ou execução concluída; não implica sempre que um módulo terminou.
+
+A recuperação filtra o nome do módulo, mas não a versão: um Modbus expirado com ciclo pode ser recuperado para queued/failed preservando a versão. A seleção de execução rejeita versões incompatíveis e emite diagnóstico; não faz atualização silenciosa.
+
+### backend/module_recovery.py
+
+- Contém `ModuleRecoveryCursor` e `recover_expired_modules(..., scan_cursor=None)`.
+- Com cursor persistente, percorre `(analysis_id, module_name)` por lotes e avança também perante locks ocupados.
+- Dá a volta ao conjunto, evitando que os mesmos primeiros candidatos bloqueados ocultem indefinidamente os seguintes numa execução contínua estável.
+- O cursor é apenas memória local; muda/reinicia com o âmbito ou processo. Não é token, lease ou reserva.
+- Sem cursor, mantém o percurso anterior pelos candidatos de lease mais antiga.
+- Preserva a ordem: advisory lock transacional, revalidação com FOR UPDATE SKIP LOCKED e atualização.
+- Não altera contadores ou UUIDs de ciclo durante a recuperação.
+
+### backend/module_runner.py e cálculo Modbus
+
+Os contratos foram preservados:
+
+- `task(connection)` não confirma/reverte/fecha a ligação fornecida.
+- Advisory lock de sessão na mesma ligação da transação dos resultados.
+- Chave partilhada com a recuperação: `hashtextextended(f"{analysis_id}:{module_name}", 0)`.
+- Reserva queued atómica e sujeita à versão, ciclo, atraso e limite.
+- Publicação sujeita a run_token, processing e lease válida.
+- Resultados e completed confirmados em conjunto.
+- `compute_modbus.compute(..., connection=...)` usa a ligação externa sem a fechar.
+
+### tools/run_interruptible_worker.py
+
+Passou a chamar `worker.process_ingestion_job()`, não `worker.main()`, para continuar dedicado à ingestão e não consumir primeiro módulos globais.
+
+## 4. Configuração observada
+
+| Variável/versão | Valor confirmado |
+|---|---|
+| `MODULE_MAX_ATTEMPTS` | `3` |
+| `MODULE_RETRY_DELAY_SECONDS` | `5` |
+| `MODULE_VERSION` e versão Modbus exigida pela API | `read-write-functions-1-6-15-16-22-23-v1` |
+| `EXTRACTOR_VERSION`, segundo o código fornecido | `ot-v2-summary-modbus-6` |
+
+As leases curtas usadas pelos processos filhos dos testes são configuração exclusiva desses processos. Não representam mudança do `.env` ou dos valores normais da instalação.
+
+As migrações 018_execution_recovery.sql e 019_module_execution_cycles.sql já estavam aplicadas. Não voltar a executá-las sem consultar o esquema e o histórico.
+
+## 5. Política de tentativas e falhas
+
+- `attempt_count` é o total histórico das execuções de um módulo.
+- `cycle_attempt_count` limita o ciclo atual.
+- `execution_cycle_id` mantém-se em repetições automáticas.
+- Uma execução manual explícita pelo runner/CLI pode iniciar um novo ciclo; o wrapper do worker deixou de usar esse modo.
+- Recuperar uma lease não incrementa tentativas. A nova reserva é que incrementa os contadores.
+- Exceção normal com posse e lease válidas marca failed; não há repetição automática de todas as exceções.
+- Morte abrupta ou perda de lease pode deixar processing expirado, sujeito à recuperação e ao limite.
+- Resultados anteriores podem permanecer na base depois de uma falha. Isso não torna o módulo completed; a API continua a exigir estado e versão adequados.
+- Registos sem lease/ciclo não são recuperados sem política explícita.
+
+## 6. Matriz da regressão aprovada
+
+### Unitários
+
+```bash
+python3 -m unittest discover -s backend/tests -p 'test_modbus*.py' -v
+```
+
+Resultado fornecido: 71 testes, todos aprovados. Isto não representa suporte integral do protocolo nem cobre todas as mensagens/reassemblagens possíveis.
+
+### Validadores
+
+| Comando/módulo | Âmbito demonstrado |
+|---|---|
+| `tools.validate_worker_cycle` | Coordenação com processadores/IO simulados; alternância e isolamento de falhas. |
+| `tools.validate_analysis_heartbeat` | Renovação, expiração e não reativação da lease de ingestão. |
+| `tools.validate_analysis_publication` | Publicação protegida e agendamento atómico do ciclo Modbus. |
+| `tools.validate_analysis_takeover` | Troca de posse sequencial; token antigo rejeitado e rollback. |
+| `tools.validate_ingestion_recovery` | Recuperação limitada, atraso, limite e preservação de registos excluídos. |
+| `tools.validate_module_atomicity` | Resultados e conclusão; rollback e preservação do resultado anterior. |
+| `tools.validate_module_ownership` | Rejeição de publicação com token substituído. |
+| `tools.validate_module_heartbeat` | Renovação, expiração e não reativação da lease do módulo. |
+| `tools.validate_module_expired_publication` | Lease expirada rejeita publicação sem alterar resultados anteriores. |
+| `tools.validate_module_recovery` | Estados completos, ciclos originais, contadores e advisory locks. |
+| `tools.validate_module_queue` | Elegibilidade, versão, atraso, ciclo, limite e ausência de repetição. |
+| `tools.validate_worker_module_queue` | Wrapper from_queue=True; retornos, falhas e ingestão preservada. |
+| `tools.validate_module_recovery_scan` | Progresso entre lotes apesar de candidatos com advisory locks ocupados. |
+| `tools.validate_worker_module_consumer` | Consumo e recuperação restritos; exclusões e preservação dos dados. |
+| `tools.validate_worker_modbus_real` | Cálculo FC23 real, recuperação com expiração injetada e limite do ciclo. |
+| `tools.validate_ingestion_failure_ownership` | UPDATE real de falha; exceções, posse e expiração controladas. |
+| `tools.validate_worker_module_interrupt` | SIGKILL após cálculo real, antes de publicação; rollback e expiração natural. |
+| `tools.validate_worker_module_concurrency` | Dois processos disputam um candidato; apenas um executa o cálculo real. |
+| `tools.validate_ingestion_concurrency` | Dois processos usam claim_job() real; SKIP LOCKED e reservas distintas. |
+| `tools.validate_ingestion_copy_interrupt` | SIGKILL durante cada COPY; rollback, recuperação e nova ingestão real. |
+| `tools.validate_worker_global` | main() global real, TShark, recuperação de módulo e consumo posterior. |
+
+Os avisos ou frases de limite impressos por cada validador descrevem esse teste individual. Não anulam resultados demonstrados por outros validadores da mesma regressão. Também não devem ser removidos para aparentar cobertura superior à real.
+
+## 7. Evidência dos principais cenários
+
+### Módulo real FC23
+
+Referência sintética usada: `ef2bf6ca-1fd8-4218-bd87-e658d5216597`.
+
+- 15 pacotes, três operações: uma normal, uma exceção e uma ambígua.
+- Frame 11 para investigação.
+- Pedidos e respostas nunca correlacionados entre capturas/análises.
+- Resultados reais equivalentes à referência, excluindo operation_id regenerados quando o teste compara semântica.
+
+Este UUID é específico da instalação e deve ser confirmado antes de novos testes. Nenhum segredo ou PCAP real deve ser incluído no Git.
+
+### Interrupção real do módulo
+
+- Filho interrompido por SIGKILL após cálculo, antes da publicação/commit.
+- Heartbeat e advisory lock observados ativos antes da morte.
+- Alterações pendentes não ficaram visíveis; resultados anteriores preservados por rollback.
+- Lease expirou naturalmente.
+- Recuperação com o mesmo ciclo, novo token, histórico 22 e tentativa de ciclo 2 na fixture.
+
+### Concorrência de reserva
+
+- Módulos: dois processos selecionaram o mesmo candidato antes da disputa; só um executou e o outro devolveu False.
+- Ingestão: dois processos ignoraram uma linha bloqueada, disputaram um candidato e reservaram candidatos distintos sem reutilizar tokens.
+- As reservas processing não voltaram a ser reservadas.
+
+Isto não equivale a dois workers globais completos nem a dois COPY simultâneos.
+
+### Interrupção real durante COPY
+
+Dois casos independentes, com 4096 linhas TSV sintéticas:
+
+1. COPY dos resumos interrompido.
+2. COPY dos detalhes interrompido, após o COPY dos resumos mas antes do commit conjunto.
+
+O PostgreSQL confirmou COPY ativo e linhas processadas. Em ambos os casos:
+
+- Heartbeat ativo antes do SIGKILL.
+- Zero resumos, detalhes e módulos confirmados após o rollback.
+- Lease expirada naturalmente, sem UPDATE para forçar o prazo.
+- Segunda tentativa com novo token, 4096 resumos e 4096 detalhes corretos e sem duplicação.
+- Um módulo queued agendado no commit, com ciclo novo e zero execuções.
+- Referência preservada e cópia temporária removida.
+
+O TSV substituiu apenas a extração TShark. Não houve execução de módulos nesses casos.
+
+### Ciclo global real
+
+O validador final executou `worker.main()` real, com filas exclusivas:
+
+- A: módulo expirado recuperado sem alterar a ingestão já concluída.
+- B: TShark e ingestão reais sobre a captura sintética existente.
+- B ficou queued com zero execuções antes do consumo posterior.
+- A respeitou next_attempt_at e preservou o UUID do ciclo.
+- Módulos A/B terminaram com resultados equivalentes à referência.
+- A manteve a tentativa 7 da ingestão; B manteve apenas uma tentativa.
+- Referência e hash do ficheiro original preservados.
+- Passagem final sem trabalho e duas análises temporárias removidas.
+
+A expiração inicial de A foi injetada por SQL; a morte real foi validada noutro teste.
+
+## 8. Limites e pendências após este checkpoint
+
+Não marcar como aprovados sem novos testes:
+
+- Modo CLI `--continuous`, incluindo polling prolongado e backoff no processo real.
+- Dois workers globais completos em execução concorrente.
+- Duas ingestões completas simultâneas e dois COPY simultâneos.
+- Latência/equidade sob carga sustentada, reinícios frequentes e muitas capturas.
+- Quedas/reinícios do PostgreSQL, partições de rede ou confirmação de commit ambígua.
+- Benchmark de memória, CPU, disco ou capturas grandes.
+- Aprovação de segurança ou prontidão para produção.
+
+Pendências conhecidas mantidas:
+
+- TShark continua a emitir diagnóstico no ensaio global. O output agregado não identifica a causa nem demonstra correção do aviso histórico falco-events.so/libgrpc++.
+- Persistir e analisar os diagnósticos TShark.
+- Limites de recursos, redução de memória do cálculo Modbus e medições de escala.
+- Executor automático de limpezas pendentes e política de eliminação perante módulos queued/processing.
+- Reutilização por cobertura/versão, duplicados históricos e migrações consolidadas.
+- Autenticação/autorização, isolamento por projeto/utilizador, permissões mínimas da base, backups, monitorização e quotas.
+- Limitações Modbus já documentadas: uma mensagem suportada por frame, reassemblagem complexa parcial, direção de certas operações dependente da porta 502 e operation_id regenerados.
+
+Não inferir ataque a partir de escrita, autorização a partir de resposta normal ou alteração física a partir de eco.
+
+## 9. Operação e testes
+
+Projeto local: `~/OT-V2`. PostgreSQL continua gerido pelo Compose externo de `~/OT-tool`, segundo o contexto fornecido.
+
+- Reiniciar o worker depois de alterar código; não manter processos antigos ativos.
+- `python3 -m backend.worker` já tenta as duas filas globalmente, mesmo sem `--continuous`.
+- Não executar validadores temporários com workers ativos sem analisar interferências.
+- Para validadores com `--confirm-exclusive`, parar também a API e não submeter análises por outros processos.
+- Manter PostgreSQL ligado. Não usar `docker compose down -v` para parar normalmente.
+- Os testes removem apenas os seus próprios dados temporários. Interromper o processo pai do teste pode impedir essa limpeza; não resolver apagando capturas ou volumes.
+- O fim da regressão fornece um estado naquele instante; não garante que não apareceram trabalhos ou processos posteriormente.
+
+## 10. Fecho documental e Git
+
+Antes do commit:
+
+1. Acrescentar este documento ao projeto e referenciá-lo nos documentos de estado/retoma.
+2. Substituir as indicações antigas de que a recuperação de módulos não estava ligada ao worker por uma referência a este checkpoint e aos seus limites.
+3. Inspecionar `git status --short`, `git diff --stat`, `git diff --check` e o diff completo dos ficheiros envolvidos.
+4. Rever também os ficheiros novos: não aparecem no `git diff` normal enquanto não forem staged.
+5. Selecionar explicitamente código, testes e documentação pertinentes. Não usar `git add .` sem revisão.
+6. Não incluir `.env`, credenciais, PCAPs reais, dumps, volumes ou resultados sensíveis.
+7. Confirmar o commit e registar o seu hash real; não inventar nem pressupor que foi criado.
+
+Mensagem de commit sugerida, ainda não executada:
+
+```text
+Integrate PostgreSQL module queue and recovery into worker
+```
+
+## 11. Mensagem de retoma sugerida
+
+> Lê o checkpoint da fila e recuperação de módulos e os documentos de estado atualizados. A regressão fornecida aprovou 71 unitários Modbus e 21 validadores, incluindo main() real, concorrência de reservas e SIGKILL durante cada COPY. A integração está validada nesse âmbito; não tratar --continuous, dois workers globais, ingestões completas simultâneas ou escala como aprovados. Inspeciona o código atual antes de alterar transações, bloqueios, tokens, leases ou ciclos. Confirma o estado documental e o hash do checkpoint Git antes de iniciar a próxima funcionalidade.

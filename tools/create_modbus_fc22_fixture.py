@@ -1,0 +1,123 @@
+from decimal import Decimal
+from pathlib import Path
+import struct
+
+from scapy.all import Ether, IP, TCP, Raw, wrpcap
+
+
+OUTPUT = (
+    Path(__file__).resolve().parent.parent
+    / "tests"
+    / "fixtures"
+    / "modbus_fc22_test.pcap"
+)
+
+CLIENT_IP = "192.0.2.10"
+SERVER_IP = "192.0.2.20"
+
+CLIENT_MAC = "02:00:00:00:00:10"
+SERVER_MAC = "02:00:00:00:00:20"
+
+CLIENT_PORT = 40000
+SERVER_PORT = 502
+
+packets = []
+base_time = Decimal("1700400000")
+
+
+def add_packet(from_client, flags, seq, ack, payload=None):
+    if from_client:
+        src_ip, dst_ip = CLIENT_IP, SERVER_IP
+        src_mac, dst_mac = CLIENT_MAC, SERVER_MAC
+        sport, dport = CLIENT_PORT, SERVER_PORT
+    else:
+        src_ip, dst_ip = SERVER_IP, CLIENT_IP
+        src_mac, dst_mac = SERVER_MAC, CLIENT_MAC
+        sport, dport = SERVER_PORT, CLIENT_PORT
+
+    packet = (
+        Ether(src=src_mac, dst=dst_mac)
+        / IP(src=src_ip, dst=dst_ip)
+        / TCP(
+            sport=sport,
+            dport=dport,
+            flags=flags,
+            seq=seq,
+            ack=ack,
+        )
+    )
+
+    if payload is not None:
+        packet = packet / Raw(load=payload)
+
+    packet.time = (
+        base_time
+        + Decimal(len(packets)) / Decimal("1000")
+    )
+
+    packets.append(packet)
+
+
+def modbus_message(transaction_id, pdu):
+    return (
+        struct.pack(
+            "!HHHB",
+            transaction_id,
+            0,                  # Protocol ID
+            len(pdu) + 1,       # Inclui Unit ID
+            1,                  # Unit ID
+        )
+        + pdu
+    )
+
+
+# FC22: função, endereço, máscara AND e máscara OR.
+pdu = struct.pack(
+    "!BHHH",
+    22,
+    100,
+    0xFF00,
+    0x0055,
+)
+
+request = modbus_message(400, pdu)
+response = modbus_message(400, pdu)
+
+client_seq = 1001
+server_seq = 5001
+
+# Frames 1–3: handshake.
+add_packet(True, "S", 1000, 0)
+add_packet(False, "SA", 5000, 1001)
+add_packet(True, "A", client_seq, server_seq)
+
+# Frame 4: pedido.
+add_packet(True, "PA", client_seq, server_seq, request)
+client_seq += len(request)
+
+# Frame 5: resposta normal com eco.
+add_packet(False, "PA", server_seq, client_seq, response)
+server_seq += len(response)
+
+# Frame 6: ACK.
+add_packet(True, "A", client_seq, server_seq)
+
+# Frames 7–9: fecho.
+add_packet(True, "FA", client_seq, server_seq)
+client_seq += 1
+
+add_packet(False, "FA", server_seq, client_seq)
+server_seq += 1
+
+add_packet(True, "A", client_seq, server_seq)
+
+OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+wrpcap(str(OUTPUT), packets)
+
+print(f"Captura criada: {OUTPUT}")
+print(f"Frames: {len(packets)}")
+print("FC22: pedido 4 -> resposta 5")
+print("Endereço: 100")
+print("Máscara AND: 0xFF00")
+print("Máscara OR: 0x0055")
+print("Nenhum pacote foi enviado à rede.")

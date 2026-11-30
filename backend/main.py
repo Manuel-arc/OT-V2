@@ -1,0 +1,2216 @@
+import base64
+import binascii
+import json
+import os
+from pathlib import Path
+from typing import Literal
+from uuid import UUID
+import hashlib
+import tempfile
+
+import hashlib
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4
+
+from fastapi import File, UploadFile, Response
+
+from ipaddress import ip_address
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Query
+import psycopg
+from psycopg.rows import dict_row
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+app = FastAPI(
+    title="OT-V2",
+    version="0.2.0",
+)
+
+MODBUS_API_MODULE_VERSION = "read-write-functions-1-6-15-16-22-23-v1"
+
+SortOrder = Literal[
+    "frame",
+    "protocol_asc",
+    "protocol_desc",
+]
+
+PROTOCOL_SQL = "COALESCE(primary_protocol, 'unknown')"
+
+
+def connect():
+    return psycopg.connect(
+        host=os.getenv("PGHOST", "127.0.0.1"),
+        port=int(os.getenv("PGPORT", "5432")),
+        dbname=os.getenv("POSTGRES_DB", "ot_pcap"),
+        user=os.getenv("POSTGRES_USER", "ot_app"),
+        password=os.environ["POSTGRES_PASSWORD"],
+        connect_timeout=5,
+        row_factory=dict_row,
+    )
+
+
+def encode_cursor(analysis_id, sort, packet):
+    """Guardar os valores necessários para continuar a ordenação."""
+
+    payload = {
+        "version": 1,
+        "analysis_id": str(analysis_id),
+        "sort": sort,
+        "packet_number": packet["packet_number"],
+        "protocol": packet["protocol"],
+    }
+
+    content = json.dumps(
+        payload,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return base64.urlsafe_b64encode(content).decode("ascii")
+
+
+def decode_cursor(token, analysis_id, sort):
+    """Validar o cursor e a análise/ordenação a que pertence."""
+
+    try:
+        content = base64.b64decode(
+            token,
+            altchars=b"-_",
+            validate=True,
+        )
+
+        payload = json.loads(content)
+
+        if not isinstance(payload, dict):
+            raise ValueError("Estrutura inválida")
+
+        if (
+            payload.get("version") != 1
+            or payload.get("analysis_id") != str(analysis_id)
+            or payload.get("sort") != sort
+        ):
+            raise ValueError("Cursor de outra seleção")
+
+        number = payload.get("packet_number")
+        protocol = payload.get("protocol")
+
+        if type(number) is not int or number < 1:
+            raise ValueError("Número de frame inválido")
+
+        if not isinstance(protocol, str):
+            raise ValueError("Protocolo inválido")
+
+        return payload
+
+    except (
+        ValueError,
+        TypeError,
+        UnicodeError,
+        binascii.Error,
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Cursor inválido ou incompatível com a análise "
+                "e a ordenação. Reinicia na primeira página."
+            ),
+        )
+
+
+@app.get("/analyses/{analysis_id}/packets")
+def list_packets(
+    analysis_id: UUID,
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    sort: SortOrder = "frame",
+    cursor: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=2048,
+    ),
+):
+    # Mantemos after apenas para compatibilidade com o
+    # frontend atual, que pagina pela ordem original.
+    if cursor is not None and after != 0:
+        raise HTTPException(
+            status_code=422,
+            detail="Utiliza cursor ou after, não ambos.",
+        )
+
+    if sort != "frame" and after != 0:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Na ordenação por protocolo, utiliza "
+                "next_cursor para obter a página seguinte."
+            ),
+        )
+
+    cursor_data = (
+        decode_cursor(cursor, analysis_id, sort)
+        if cursor is not None
+        else None
+    )
+
+    conditions = ["analysis_id = %s"]
+    parameters = [analysis_id]
+
+    if sort == "frame":
+        last_frame = (
+            cursor_data["packet_number"]
+            if cursor_data is not None
+            else after
+        )
+
+        conditions.append("packet_number > %s")
+        parameters.append(last_frame)
+
+        order_by = "packet_number ASC"
+
+    else:
+        ascending = sort == "protocol_asc"
+
+        # São fragmentos internos e não valores vindos do utilizador.
+        direction = "ASC" if ascending else "DESC"
+        comparison = ">" if ascending else "<"
+
+        if cursor_data is not None:
+            conditions.append(
+                f"""
+                (
+                    {PROTOCOL_SQL} {comparison} %s
+                    OR (
+                        {PROTOCOL_SQL} = %s
+                        AND packet_number > %s
+                    )
+                )
+                """
+            )
+
+            parameters.extend([
+                cursor_data["protocol"],
+                cursor_data["protocol"],
+                cursor_data["packet_number"],
+            ])
+
+        order_by = (
+            f"{PROTOCOL_SQL} {direction}, packet_number ASC"
+        )
+
+    with connect() as connection:
+        analysis = connection.execute(
+            """
+            SELECT status, packet_count
+            FROM analyses
+            WHERE analysis_id = %s
+            """,
+            (analysis_id,),
+        ).fetchone()
+
+        if analysis is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Análise não encontrada",
+            )
+
+        if analysis["status"] != "completed":
+            raise HTTPException(
+                status_code=409,
+                detail="A importação da análise não está concluída",
+            )
+
+        query = f"""
+            SELECT
+                packet_number,
+                timestamp::text AS timestamp,
+                host(src_ip) AS source,
+                host(dst_ip) AS destination,
+                wire_length AS size_bytes,
+                {PROTOCOL_SQL} AS protocol
+
+            FROM packet_summaries
+
+            WHERE {" AND ".join(conditions)}
+
+            ORDER BY {order_by}
+
+            LIMIT %s
+        """
+
+        parameters.append(limit + 1)
+
+        rows = connection.execute(
+            query,
+            parameters,
+        ).fetchall()
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+
+    next_cursor = (
+        encode_cursor(analysis_id, sort, items[-1])
+        if has_more and items
+        else None
+    )
+
+    return {
+        "analysis_id": analysis_id,
+        "sort": sort,
+        "total_packets": analysis["packet_count"],
+        "items": items,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+
+        # Compatibilidade com o frontend anterior.
+        "next_after": (
+            items[-1]["packet_number"]
+            if sort == "frame" and has_more and items
+            else None
+        ),
+    }
+
+# ============================================================
+# RESUMOS DE ORIGENS E DESTINOS
+# ============================================================
+
+Direction = Literal["source", "destination"]
+
+# Apenas nomes de colunas definidos pela aplicação.
+ENDPOINT_COLUMNS = {
+    "source": ("src_ip", "src_port"),
+    "destination": ("dst_ip", "dst_port"),
+}
+
+
+def require_completed_analysis(connection, analysis_id):
+    analysis = connection.execute(
+        """
+        SELECT status
+        FROM analyses
+        WHERE analysis_id = %s
+        """,
+        (analysis_id,),
+    ).fetchone()
+
+    if analysis is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Análise não encontrada",
+        )
+
+    if analysis["status"] != "completed":
+        raise HTTPException(
+            status_code=409,
+            detail="A importação da análise não está concluída",
+        )
+
+
+@app.get("/analyses/{analysis_id}/endpoints/{direction}")
+def list_endpoint_summary(
+    analysis_id: UUID,
+    direction: Direction,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    ip_column, port_column = ENDPOINT_COLUMNS[direction]
+
+    with connect() as connection:
+        require_completed_analysis(connection, analysis_id)
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                host({ip_column}) AS ip,
+                COUNT(*) AS packet_count,
+
+                COUNT(
+                    DISTINCT (transport, {port_column})
+                ) FILTER (
+                    WHERE {port_column} IS NOT NULL
+                ) AS port_count,
+
+                COUNT(*) FILTER (
+                    WHERE {port_column} IS NULL
+                ) AS packets_without_port
+
+            FROM packet_summaries
+
+            WHERE analysis_id = %s
+              AND {ip_column} IS NOT NULL
+
+            GROUP BY {ip_column}
+
+            ORDER BY
+                packet_count DESC,
+                {ip_column}
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (analysis_id, limit + 1, offset),
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_id": analysis_id,
+        "direction": direction,
+        "scope": "entire_analysis",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": (
+            offset + limit if has_more else None
+        ),
+    }
+
+@app.get("/analyses/{analysis_id}/endpoints/{direction}/ports")
+def list_endpoint_ports(
+    analysis_id: UUID,
+    direction: Direction,
+    ip: str = Query(min_length=1, max_length=45),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    try:
+        normalized_ip = str(ip_address(ip.strip()))
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="Endereço IP inválido",
+        )
+
+    ip_column, port_column = ENDPOINT_COLUMNS[direction]
+
+    with connect() as connection:
+        require_completed_analysis(connection, analysis_id)
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                transport,
+                {port_column} AS port,
+                COUNT(*) AS packet_count
+
+            FROM packet_summaries
+
+            WHERE analysis_id = %s
+              AND {ip_column} = %s::inet
+
+            GROUP BY transport, {port_column}
+
+            ORDER BY
+                packet_count DESC,
+                transport ASC NULLS LAST,
+                {port_column} ASC NULLS LAST
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (
+                analysis_id,
+                normalized_ip,
+                limit + 1,
+                offset,
+            ),
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_id": analysis_id,
+        "direction": direction,
+        "ip": normalized_ip,
+        "scope": "entire_analysis",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": (
+            offset + limit if has_more else None
+        ),
+    }
+
+@app.get("/analyses/{analysis_id}/protocol-distribution")
+def get_protocol_distribution(analysis_id: UUID):
+    with connect() as connection:
+        require_completed_analysis(
+            connection,
+            analysis_id,
+        )
+
+        rows = connection.execute(
+            """
+            WITH protocol_counts AS (
+                SELECT
+                    COALESCE(
+                        primary_protocol,
+                        'unknown'
+                    ) AS protocol,
+
+                    COUNT(*) AS packet_count
+
+                FROM packet_summaries
+
+                WHERE analysis_id = %s
+
+                GROUP BY COALESCE(
+                    primary_protocol,
+                    'unknown'
+                )
+            ),
+            distribution AS (
+                SELECT
+                    protocol,
+                    packet_count,
+
+                    SUM(packet_count) OVER () AS total_packets
+
+                FROM protocol_counts
+            )
+            SELECT
+                protocol,
+                packet_count,
+                total_packets::bigint AS total_packets,
+
+                (
+                    100.0 * packet_count
+                    / NULLIF(total_packets, 0)
+                )::text AS percentage
+
+            FROM distribution
+
+            ORDER BY
+                packet_count DESC,
+                protocol ASC
+            """,
+            (analysis_id,),
+        ).fetchall()
+
+    total_packets = rows[0]["total_packets"] if rows else 0
+
+    items = [
+        {
+            "protocol": row["protocol"],
+            "packet_count": row["packet_count"],
+            "percentage": row["percentage"],
+        }
+        for row in rows
+    ]
+
+    return {
+        "analysis_id": analysis_id,
+        "scope": "entire_analysis",
+        "classification": "exclusive_primary_protocol",
+        "total_packets": total_packets,
+        "items": items,
+    }
+
+# ============================================================
+# UPLOAD DE CAPTURAS
+# ============================================================
+
+CAPTURE_SIGNATURES = {
+    # PCAP: diferentes ordens de bytes e precisões temporais.
+    b"\xd4\xc3\xb2\xa1": "pcap",
+    b"\xa1\xb2\xc3\xd4": "pcap",
+    b"\x4d\x3c\xb2\xa1": "pcap",
+    b"\xa1\xb2\x3c\x4d": "pcap",
+
+    # PCAPNG: Section Header Block.
+    b"\x0a\x0d\x0d\x0a": "pcapng",
+}
+
+
+def get_capture_directory():
+    directory = Path(
+        os.getenv("CAPTURES_DIR", "./data/captures")
+    ).expanduser()
+
+    if not directory.is_absolute():
+        directory = PROJECT_ROOT / directory
+
+    directory.mkdir(parents=True, exist_ok=True)
+
+    return directory.resolve()
+
+
+@app.post("/captures", status_code=201)
+def upload_capture(
+    response: Response,
+    file: UploadFile = File(...),
+):
+    """
+    Guardar uma captura nova ou reutilizar conteúdo existente.
+
+    A identificação de conteúdo repetido é feita por SHA256.
+    Este endpoint não inicia a análise.
+    """
+
+    capture_id = uuid4()
+    directory = get_capture_directory()
+
+    max_size = int(
+        os.getenv("MAX_UPLOAD_MB", "512")
+    ) * 1024 * 1024
+
+    if max_size <= 0:
+        raise RuntimeError(
+            "MAX_UPLOAD_MB deve ser superior a zero"
+        )
+
+    original_filename = (
+        (file.filename or "capture")
+        .replace("\\", "/")
+        .rsplit("/", 1)[-1]
+    ) or "capture"
+
+    fd, temporary_name = tempfile.mkstemp(
+        dir=directory,
+        prefix=".upload-",
+        suffix=".tmp",
+    )
+
+    temporary_path = Path(temporary_name)
+    final_path = None
+    completed = False
+
+    digest = hashlib.sha256()
+    size = 0
+
+    try:
+        with os.fdopen(fd, "wb") as destination:
+            header = file.file.read(4)
+            capture_format = CAPTURE_SIGNATURES.get(header)
+
+            if capture_format is None:
+                raise HTTPException(
+                    status_code=415,
+                    detail=(
+                        "Formato não suportado. "
+                        "Envia uma captura PCAP ou PCAPNG."
+                    ),
+                )
+
+            destination.write(header)
+            digest.update(header)
+            size += len(header)
+
+            while True:
+                chunk = file.file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                size += len(chunk)
+
+                if size > max_size:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "O ficheiro excede o limite de "
+                            f"{max_size // (1024 * 1024)} MiB."
+                        ),
+                    )
+
+                destination.write(chunk)
+                digest.update(chunk)
+
+        content_hash = digest.hexdigest()
+        existing = None
+
+        with connect() as connection:
+            # Bloqueio por conteúdo durante esta transação.
+            # Dois uploads iguais esperam um pelo outro,
+            # mesmo que ainda não exista uma captura registada.
+            connection.execute(
+                """
+                SELECT pg_advisory_xact_lock(
+                    hashtextextended(%s, 0)
+                )
+                """,
+                (f"capture-upload:{content_hash}",),
+            )
+
+            # Existem duplicados antigos. Preferimos um registo
+            # com análise concluída e, entre esses, a mais recente.
+            existing = connection.execute(
+                """
+                SELECT
+                    c.capture_id,
+                    c.original_filename,
+                    c.file_size,
+
+                    a.analysis_id,
+                    a.status AS analysis_status
+
+                FROM captures c
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        analysis_id,
+                        status,
+                        created_at
+
+                    FROM analyses
+
+                    WHERE capture_id = c.capture_id
+
+                    ORDER BY
+                        (status = 'completed') DESC,
+                        created_at DESC,
+                        analysis_id DESC
+
+                    LIMIT 1
+                ) a ON true
+
+                WHERE c.sha256 = %s
+
+                ORDER BY
+                    (a.status = 'completed') DESC NULLS LAST,
+                    a.created_at DESC NULLS LAST,
+                    c.uploaded_at DESC,
+                    c.capture_id DESC
+
+                LIMIT 1
+                """,
+                (content_hash,),
+            ).fetchone()
+
+            if existing is None:
+                final_path = (
+                    directory / f"{capture_id}.{capture_format}"
+                )
+
+                os.replace(temporary_path, final_path)
+
+                connection.execute(
+                    """
+                    INSERT INTO captures (
+                        capture_id,
+                        original_filename,
+                        file_size,
+                        sha256,
+                        storage_path
+                    )
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        capture_id,
+                        original_filename,
+                        size,
+                        content_hash,
+                        str(final_path),
+                    ),
+                )
+
+        # Ao sair do contexto sem erro, a transação foi confirmada.
+        completed = True
+
+        if existing is not None:
+            response.status_code = 200
+
+            return {
+                "capture_id": existing["capture_id"],
+                "original_filename": existing["original_filename"],
+                "uploaded_filename": original_filename,
+                "file_size": existing["file_size"],
+                "sha256": content_hash,
+                "format": capture_format,
+                "upload_status": "already_exists",
+                "reused_existing_capture": True,
+                "analysis_id": existing["analysis_id"],
+                "analysis_status": (
+                    existing["analysis_status"] or "not_started"
+                ),
+            }
+
+        return {
+            "capture_id": capture_id,
+            "original_filename": original_filename,
+            "uploaded_filename": original_filename,
+            "file_size": size,
+            "sha256": content_hash,
+            "format": capture_format,
+            "upload_status": "stored",
+            "reused_existing_capture": False,
+            "analysis_id": None,
+            "analysis_status": "not_started",
+        }
+
+    finally:
+        file.file.close()
+        temporary_path.unlink(missing_ok=True)
+
+        if not completed and final_path is not None:
+            final_path.unlink(missing_ok=True)
+            
+@app.post("/captures/{capture_id}/analyses", status_code=202)
+def request_analysis(capture_id: UUID):
+    with connect() as connection:
+        # Serializa pedidos de análise para esta captura.
+        capture = connection.execute(
+            """
+            SELECT capture_id
+            FROM captures
+            WHERE capture_id = %s
+            FOR UPDATE
+            """,
+            (capture_id,),
+        ).fetchone()
+
+        if capture is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Captura não encontrada",
+            )
+
+        # Evita criar vários trabalhos ativos para o mesmo
+        # ficheiro através deste endpoint.
+        existing = connection.execute(
+            """
+            SELECT analysis_id, status
+            FROM analyses
+            WHERE capture_id = %s
+              AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (capture_id,),
+        ).fetchone()
+
+        if existing is not None:
+            return {
+                "capture_id": capture_id,
+                "analysis_id": existing["analysis_id"],
+                "status": existing["status"],
+                "reused_active_job": True,
+            }
+
+        analysis_id = uuid4()
+
+        connection.execute(
+            """
+            INSERT INTO analyses (
+                analysis_id,
+                capture_id,
+                status,
+                schema_version,
+                detail_coverage
+            )
+            VALUES (
+                %s,
+                %s,
+                'queued',
+                1,
+                'selected_fields'
+            )
+            """,
+            (analysis_id, capture_id),
+        )
+
+    return {
+        "capture_id": capture_id,
+        "analysis_id": analysis_id,
+        "status": "queued",
+        "reused_active_job": False,
+    }
+
+@app.get("/analyses/{analysis_id}")
+def get_analysis_status(analysis_id: UUID):
+    with connect() as connection:
+        analysis = connection.execute(
+            """
+            SELECT
+                a.analysis_id,
+                a.capture_id,
+                c.original_filename,
+                a.status,
+                a.packet_count,
+                a.detail_coverage,
+                a.created_at,
+                a.completed_at,
+                (a.error_summary IS NOT NULL) AS has_error
+
+            FROM analyses a
+
+            JOIN captures c
+              ON c.capture_id = a.capture_id
+
+            WHERE a.analysis_id = %s
+            """,
+            (analysis_id,),
+        ).fetchone()
+
+    if analysis is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Análise não encontrada",
+        )
+
+    return {
+        **analysis,
+        "error_message": (
+            "A análise falhou. Consulta os logs do processamento."
+            if analysis["status"] == "failed"
+            else None
+        ),
+    }
+
+# ============================================================
+# VISTA COMBINADA DE PACOTES
+# ============================================================
+
+CombinedSort = Literal[
+    "time",
+    "protocol_asc",
+    "protocol_desc",
+]
+
+
+def selection_signature(analysis_ids):
+    normalized = sorted(str(value) for value in analysis_ids)
+
+    return hashlib.sha256(
+        json.dumps(normalized).encode("utf-8")
+    ).hexdigest()
+
+
+def encode_combined_cursor(packet, selection, sort):
+    payload = {
+        "version": 1,
+        "selection": selection,
+        "sort": sort,
+        "timestamp": packet["timestamp"],
+        "analysis_id": str(packet["analysis_id"]),
+        "packet_number": packet["packet_number"],
+        "protocol": packet["protocol"],
+    }
+
+    return base64.urlsafe_b64encode(
+        json.dumps(
+            payload,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
+
+
+def decode_combined_cursor(token, selection, sort, analysis_ids):
+    try:
+        payload = json.loads(
+            base64.b64decode(
+                token,
+                altchars=b"-_",
+                validate=True,
+            )
+        )
+
+        if not isinstance(payload, dict):
+            raise ValueError("Estrutura inválida")
+
+        if (
+            payload.get("version") != 1
+            or payload.get("selection") != selection
+            or payload.get("sort") != sort
+        ):
+            raise ValueError("Seleção ou ordenação diferente")
+
+        timestamp = Decimal(payload["timestamp"])
+        analysis_id = UUID(payload["analysis_id"])
+        packet_number = payload["packet_number"]
+        protocol = payload["protocol"]
+
+        if not timestamp.is_finite():
+            raise ValueError("Timestamp inválido")
+
+        if analysis_id not in analysis_ids:
+            raise ValueError("Análise fora da seleção")
+
+        if type(packet_number) is not int or packet_number < 1:
+            raise ValueError("Número de frame inválido")
+
+        if not isinstance(protocol, str):
+            raise ValueError("Protocolo inválido")
+
+        return {
+            "timestamp": timestamp,
+            "analysis_id": analysis_id,
+            "packet_number": packet_number,
+            "protocol": protocol,
+        }
+
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        UnicodeError,
+        InvalidOperation,
+        binascii.Error,
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Cursor inválido ou incompatível com a seleção. "
+                "Reinicia na primeira página."
+            ),
+        )
+
+
+@app.get("/packets")
+def list_combined_packets(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    sort: CombinedSort = "time",
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=4096,
+    ),
+):
+    # Não contar duas vezes uma análise repetida no pedido.
+    selected_ids = sorted(set(analysis_ids), key=str)
+    signature = selection_signature(selected_ids)
+
+    cursor_data = (
+        decode_combined_cursor(
+            cursor,
+            signature,
+            sort,
+            selected_ids,
+        )
+        if cursor is not None
+        else None
+    )
+
+    # C proporciona uma ordem textual explícita e consistente
+    # para o protocolo na ordenação e no cursor.
+    protocol_expression = (
+        "(COALESCE(p.primary_protocol, 'unknown') COLLATE \"C\")"
+    )
+
+    time_tuple = (
+        "(p.timestamp, p.analysis_id, p.packet_number)"
+    )
+
+    conditions = ["p.analysis_id = ANY(%s::uuid[])"]
+    parameters = [selected_ids]
+
+    if cursor_data is not None:
+        time_values = (
+            cursor_data["timestamp"],
+            cursor_data["analysis_id"],
+            cursor_data["packet_number"],
+        )
+
+        if sort == "time":
+            conditions.append(
+                f"{time_tuple} > (%s, %s, %s)"
+            )
+            parameters.extend(time_values)
+
+        else:
+            comparison = ">" if sort == "protocol_asc" else "<"
+
+            conditions.append(
+                f"""
+                (
+                    {protocol_expression} {comparison} %s
+                    OR (
+                        {protocol_expression} = %s
+                        AND {time_tuple} > (%s, %s, %s)
+                    )
+                )
+                """
+            )
+
+            parameters.extend([
+                cursor_data["protocol"],
+                cursor_data["protocol"],
+                *time_values,
+            ])
+
+    if sort == "time":
+        order_by = """
+            p.timestamp ASC,
+            p.analysis_id ASC,
+            p.packet_number ASC
+        """
+    else:
+        direction = "ASC" if sort == "protocol_asc" else "DESC"
+
+        order_by = f"""
+            {protocol_expression} {direction},
+            p.timestamp ASC,
+            p.analysis_id ASC,
+            p.packet_number ASC
+        """
+
+    with connect() as connection:
+        analyses = connection.execute(
+            """
+            SELECT analysis_id, capture_id, status, packet_count
+            FROM analyses
+            WHERE analysis_id = ANY(%s::uuid[])
+            """,
+            (selected_ids,),
+        ).fetchall()
+
+        if len(analyses) != len(selected_ids):
+            raise HTTPException(
+                status_code=404,
+                detail="Uma ou mais análises não existem",
+            )
+
+        if any(row["status"] != "completed" for row in analyses):
+            raise HTTPException(
+                status_code=409,
+                detail="Todas as análises devem estar concluídas",
+            )
+
+        # Evitar juntar duas execuções de análise do mesmo ficheiro.
+        capture_ids = [row["capture_id"] for row in analyses]
+
+        if len(set(capture_ids)) != len(capture_ids):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Seleciona apenas uma análise por captura."
+                ),
+            )
+
+        total_packets = sum(
+            row["packet_count"] for row in analyses
+        )
+
+        query = f"""
+            SELECT
+                p.analysis_id,
+                a.capture_id,
+                c.original_filename AS capture_name,
+                p.packet_number,
+                p.timestamp::text AS timestamp,
+                host(p.src_ip) AS source,
+                host(p.dst_ip) AS destination,
+                p.wire_length AS size_bytes,
+                COALESCE(p.primary_protocol, 'unknown') AS protocol
+
+            FROM packet_summaries p
+
+            JOIN analyses a
+              ON a.analysis_id = p.analysis_id
+
+            JOIN captures c
+              ON c.capture_id = a.capture_id
+
+            WHERE {" AND ".join(conditions)}
+
+            ORDER BY {order_by}
+
+            LIMIT %s
+        """
+
+        parameters.append(limit + 1)
+
+        rows = connection.execute(
+            query,
+            parameters,
+        ).fetchall()
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+
+    return {
+        "analysis_ids": selected_ids,
+        "capture_count": len(selected_ids),
+        "total_packets": total_packets,
+        "sort": sort,
+        "deduplication": "none",
+        "items": items,
+        "has_more": has_more,
+        "next_cursor": (
+            encode_combined_cursor(
+                items[-1],
+                signature,
+                sort,
+            )
+            if has_more and items
+            else None
+        ),
+    }
+
+def validate_analysis_selection(connection, analysis_ids):
+    """
+    Validar uma seleção de análises concluídas,
+    com apenas uma análise por captura.
+    """
+
+    selected_ids = sorted(set(analysis_ids), key=str)
+
+    analyses = connection.execute(
+        """
+        SELECT analysis_id, capture_id, status
+        FROM analyses
+        WHERE analysis_id = ANY(%s::uuid[])
+        """,
+        (selected_ids,),
+    ).fetchall()
+
+    if len(analyses) != len(selected_ids):
+        raise HTTPException(
+            status_code=404,
+            detail="Uma ou mais análises não existem",
+        )
+
+    if any(row["status"] != "completed" for row in analyses):
+        raise HTTPException(
+            status_code=409,
+            detail="Todas as análises devem estar concluídas",
+        )
+
+    capture_ids = [row["capture_id"] for row in analyses]
+
+    if len(set(capture_ids)) != len(capture_ids):
+        raise HTTPException(
+            status_code=422,
+            detail="Seleciona apenas uma análise por captura",
+        )
+
+    return selected_ids
+
+@app.get("/endpoints/{direction}")
+def list_combined_endpoints(
+    direction: Direction,
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    ip_column, port_column = ENDPOINT_COLUMNS[direction]
+
+    with connect() as connection:
+        selected_ids = validate_analysis_selection(
+            connection,
+            analysis_ids,
+        )
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                host({ip_column}) AS ip,
+
+                COUNT(*) AS packet_count,
+
+                COUNT(
+                    DISTINCT (transport, {port_column})
+                ) FILTER (
+                    WHERE {port_column} IS NOT NULL
+                ) AS port_count,
+
+                COUNT(*) FILTER (
+                    WHERE {port_column} IS NULL
+                ) AS packets_without_port
+
+            FROM packet_summaries
+
+            WHERE analysis_id = ANY(%s::uuid[])
+              AND {ip_column} IS NOT NULL
+
+            GROUP BY {ip_column}
+
+            ORDER BY
+                packet_count DESC,
+                {ip_column}
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (selected_ids, limit + 1, offset),
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_ids": selected_ids,
+        "direction": direction,
+        "scope": "selected_analyses",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+@app.get("/endpoints/{direction}/ports")
+def list_combined_endpoint_ports(
+    direction: Direction,
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    ip: str = Query(min_length=1, max_length=45),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    try:
+        normalized_ip = str(ip_address(ip.strip()))
+
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail="Endereço IP inválido",
+        )
+
+    ip_column, port_column = ENDPOINT_COLUMNS[direction]
+
+    with connect() as connection:
+        selected_ids = validate_analysis_selection(
+            connection,
+            analysis_ids,
+        )
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                transport,
+                {port_column} AS port,
+                COUNT(*) AS packet_count
+
+            FROM packet_summaries
+
+            WHERE analysis_id = ANY(%s::uuid[])
+              AND {ip_column} = %s::inet
+
+            GROUP BY transport, {port_column}
+
+            ORDER BY
+                packet_count DESC,
+                transport ASC NULLS LAST,
+                {port_column} ASC NULLS LAST
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (
+                selected_ids,
+                normalized_ip,
+                limit + 1,
+                offset,
+            ),
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_ids": selected_ids,
+        "direction": direction,
+        "ip": normalized_ip,
+        "scope": "selected_analyses",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+@app.get("/protocol-distribution")
+def get_combined_protocol_distribution(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+):
+    with connect() as connection:
+        selected_ids = validate_analysis_selection(
+            connection,
+            analysis_ids,
+        )
+
+        rows = connection.execute(
+            """
+            WITH protocol_counts AS (
+                SELECT
+                    COALESCE(
+                        primary_protocol,
+                        'unknown'
+                    ) AS protocol,
+
+                    COUNT(*) AS packet_count
+
+                FROM packet_summaries
+
+                WHERE analysis_id = ANY(%s::uuid[])
+
+                GROUP BY COALESCE(
+                    primary_protocol,
+                    'unknown'
+                )
+            ),
+            distribution AS (
+                SELECT
+                    protocol,
+                    packet_count,
+                    SUM(packet_count) OVER () AS total_packets
+
+                FROM protocol_counts
+            )
+            SELECT
+                protocol,
+                packet_count,
+                total_packets::bigint AS total_packets,
+
+                (
+                    100.0 * packet_count
+                    / NULLIF(total_packets, 0)
+                )::text AS percentage
+
+            FROM distribution
+
+            ORDER BY packet_count DESC, protocol
+            """,
+            (selected_ids,),
+        ).fetchall()
+
+    return {
+        "analysis_ids": selected_ids,
+        "scope": "selected_analyses",
+        "classification": "exclusive_primary_protocol",
+        "total_packets": rows[0]["total_packets"] if rows else 0,
+        "items": [
+            {
+                "protocol": row["protocol"],
+                "packet_count": row["packet_count"],
+                "percentage": row["percentage"],
+            }
+            for row in rows
+        ],
+    }
+
+@app.get("/captures")
+def list_captures(
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            WITH candidates AS (
+                SELECT
+                    c.capture_id,
+                    c.original_filename,
+                    c.file_size,
+                    c.uploaded_at,
+
+                    COALESCE(
+                        c.sha256,
+                        c.capture_id::text
+                    ) AS content_key,
+
+                    a.analysis_id,
+                    a.status AS analysis_status,
+                    a.packet_count,
+                    a.created_at AS analysis_created_at
+
+                FROM captures c
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        analysis_id,
+                        status,
+                        packet_count,
+                        created_at
+
+                    FROM analyses
+
+                    WHERE capture_id = c.capture_id
+
+                    -- Preferir uma análise concluída.
+                    -- Se não existir, mostrar a mais recente.
+                    ORDER BY
+                        (status = 'completed') DESC,
+                        created_at DESC,
+                        analysis_id DESC
+
+                    LIMIT 1
+                ) a ON true
+            ),
+            ranked AS (
+                SELECT
+                    candidates.*,
+
+                    COUNT(*) OVER (
+                        PARTITION BY content_key
+                    ) AS upload_count,
+
+                    ROW_NUMBER() OVER (
+                        PARTITION BY content_key
+
+                        ORDER BY
+                            (analysis_status = 'completed')
+                                DESC NULLS LAST,
+                            analysis_created_at DESC NULLS LAST,
+                            uploaded_at DESC,
+                            capture_id DESC
+                    ) AS position
+
+                FROM candidates
+            )
+            SELECT
+                capture_id,
+                original_filename,
+                file_size,
+                uploaded_at,
+                analysis_id,
+                analysis_status,
+                packet_count,
+                analysis_created_at,
+                upload_count
+
+            FROM ranked
+
+            WHERE position = 1
+
+            ORDER BY uploaded_at DESC, capture_id DESC
+
+            LIMIT %s
+            """,
+            (limit + 1,),
+        ).fetchall()
+
+    return {
+        "items": rows[:limit],
+        "has_more": len(rows) > limit,
+    }
+
+def managed_capture_path(storage_path):
+    """
+    Aceitar apenas ficheiros geridos pela pasta de uploads OT-V2.
+    Não apagar automaticamente capturas antigas noutras pastas.
+    """
+
+    if not storage_path:
+        raise HTTPException(
+            status_code=409,
+            detail="A captura não tem um ficheiro original registado.",
+        )
+
+    root = get_capture_directory()
+    path = Path(storage_path).expanduser()
+
+    if not path.is_absolute():
+        raise HTTPException(
+            status_code=409,
+            detail="A localização do ficheiro precisa de revisão.",
+        )
+
+    if path.is_symlink():
+        raise HTTPException(
+            status_code=409,
+            detail="Não é permitida a eliminação de ligações simbólicas.",
+        )
+
+    resolved = path.resolve()
+
+    if resolved == root or not resolved.is_relative_to(root):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "O ficheiro está fora da pasta de uploads OT-V2. "
+                "A eliminação requer revisão manual."
+            ),
+        )
+
+    if resolved.exists() and not resolved.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail="A localização não corresponde a um ficheiro.",
+        )
+
+    return resolved
+
+def cleanup_capture_file(deletion_id):
+    """
+    Executar uma tarefa de limpeza.
+
+    Se o ficheiro já não existir, a limpeza também é considerada
+    concluída. Uma tarefa pendente pode ser repetida.
+    """
+
+    with connect() as connection:
+        job = connection.execute(
+            """
+            SELECT deletion_id, storage_path, status
+            FROM capture_file_deletions
+            WHERE deletion_id = %s
+            FOR UPDATE
+            """,
+            (deletion_id,),
+        ).fetchone()
+
+        if job is None:
+            raise ValueError("Tarefa de eliminação não encontrada")
+
+        if job["status"] == "completed":
+            return True
+
+        try:
+            path = managed_capture_path(job["storage_path"])
+
+            # Verificação adicional antes de apagar do disco.
+            referenced = connection.execute(
+                """
+                SELECT 1
+                FROM captures
+                WHERE storage_path = %s
+                LIMIT 1
+                """,
+                (str(path),),
+            ).fetchone()
+
+            if referenced is not None:
+                connection.execute(
+                    """
+                    UPDATE capture_file_deletions
+                    SET error_summary =
+                        'Ficheiro ainda referenciado por outra captura'
+                    WHERE deletion_id = %s
+                    """,
+                    (deletion_id,),
+                )
+                return False
+
+            path.unlink(missing_ok=True)
+
+        except (OSError, HTTPException) as exc:
+            # Não expor caminhos ou detalhes técnicos ao frontend.
+            connection.execute(
+                """
+                UPDATE capture_file_deletions
+                SET error_summary = %s
+                WHERE deletion_id = %s
+                """,
+                (
+                    f"Limpeza pendente: {type(exc).__name__}",
+                    deletion_id,
+                ),
+            )
+            return False
+
+        connection.execute(
+            """
+            UPDATE capture_file_deletions
+            SET status = 'completed',
+                completed_at = now(),
+                error_summary = NULL
+            WHERE deletion_id = %s
+            """,
+            (deletion_id,),
+        )
+
+    return True
+
+@app.delete("/captures/{capture_id}")
+def delete_capture(capture_id: UUID, response: Response):
+    deletion_id = uuid4()
+
+    with connect() as connection:
+        # O endpoint de pedido de análise também bloqueia esta linha.
+        # Assim, não pode criar um trabalho em simultâneo com a remoção.
+        capture = connection.execute(
+            """
+            SELECT
+                capture_id,
+                original_filename,
+                storage_path
+            FROM captures
+            WHERE capture_id = %s
+            FOR UPDATE
+            """,
+            (capture_id,),
+        ).fetchone()
+
+        if capture is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Captura não encontrada",
+            )
+
+        active_job = connection.execute(
+            """
+            SELECT 1
+            FROM analyses
+            WHERE capture_id = %s
+              AND status IN ('queued', 'processing')
+            LIMIT 1
+            """,
+            (capture_id,),
+        ).fetchone()
+
+        if active_job is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Não é possível eliminar uma captura com "
+                    "análises na fila ou em processamento."
+                ),
+            )
+
+        path = managed_capture_path(capture["storage_path"])
+
+        shared_file = connection.execute(
+            """
+            SELECT 1
+            FROM captures
+            WHERE capture_id <> %s
+              AND storage_path = %s
+            LIMIT 1
+            """,
+            (capture_id, str(path)),
+        ).fetchone()
+
+        if shared_file is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "O ficheiro está associado a outra captura. "
+                    "É necessária revisão antes da eliminação."
+                ),
+            )
+
+        # A tarefa e a remoção SQL são confirmadas em conjunto.
+        connection.execute(
+            """
+            INSERT INTO capture_file_deletions (
+                deletion_id,
+                capture_id,
+                storage_path
+            )
+            VALUES (%s, %s, %s)
+            """,
+            (deletion_id, capture_id, str(path)),
+        )
+
+        connection.execute(
+            """
+            DELETE FROM captures
+            WHERE capture_id = %s
+            """,
+            (capture_id,),
+        )
+
+    # A transação SQL já foi confirmada.
+    # ON DELETE CASCADE remove análises e resultados associados.
+    try:
+        file_removed = cleanup_capture_file(deletion_id)
+    except psycopg.Error:
+        # A tarefa permanece registada para nova tentativa.
+        file_removed = False
+
+    response.status_code = 200 if file_removed else 202
+
+    return {
+        "capture_id": capture_id,
+        "original_filename": capture["original_filename"],
+        "database_deleted": True,
+        "file_cleanup_status": (
+            "completed" if file_removed else "pending"
+        ),
+        "deletion_id": deletion_id,
+    }
+
+@app.get("/modbus/summary")
+def get_modbus_summary(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+):
+    with connect() as connection:
+        selected_ids = require_modbus_selection(
+            connection,
+            analysis_ids,
+        )
+
+        coverage = connection.execute(
+            """
+            SELECT
+                a.analysis_id,
+                a.capture_id,
+                c.original_filename AS capture_name,
+                m.module_version,
+                m.status AS module_status
+
+            FROM analyses a
+
+            JOIN captures c
+              ON c.capture_id = a.capture_id
+
+            JOIN analysis_modules m
+              ON m.analysis_id = a.analysis_id
+             AND m.module_name = 'modbus'
+
+            WHERE a.analysis_id = ANY(%s::uuid[])
+
+            ORDER BY c.original_filename, a.analysis_id
+            """,
+            (selected_ids,),
+        ).fetchall()
+
+        operations = connection.execute(
+            """
+            SELECT
+                COUNT(*) AS supported_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code IN (1, 2, 3, 4)
+                ) AS supported_read_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code IN (1, 2)
+                ) AS bit_read_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code IN (3, 4)
+                ) AS register_read_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code IN (5, 6)
+                ) AS single_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code = 5
+                ) AS single_coil_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code = 6
+                ) AS single_register_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE outcome = 'normal_response'
+                ) AS normal_responses,
+
+                COUNT(*) FILTER (
+                    WHERE outcome = 'exception_response'
+                ) AS exception_responses,
+
+                COUNT(*) FILTER (
+                    WHERE outcome = 'no_response_observed'
+                ) AS requests_without_correlated_response,
+                
+                COUNT(*) FILTER (
+                    WHERE function_code IN (5, 6, 15, 16, 22)
+                ) AS supported_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code IN (15, 16)
+                ) AS multiple_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code = 15
+                ) AS multiple_coil_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE function_code = 16
+                ) AS multiple_register_write_requests,
+                
+                COUNT(*) FILTER (
+                    WHERE function_code = 22
+                ) AS mask_write_requests,
+                
+                COUNT(*) FILTER (
+                    WHERE function_code = 23
+                ) AS read_write_requests,
+
+                COUNT(*) FILTER (
+                    WHERE outcome = 'ambiguous'
+                ) AS ambiguous_operations
+                
+
+            FROM modbus_operations
+
+            WHERE analysis_id = ANY(%s::uuid[])
+            """,
+            (selected_ids,),
+        ).fetchone()
+
+        unmatched = connection.execute(
+            """
+            SELECT COUNT(*) AS unmatched_or_unsupported_frames
+            FROM modbus_unmatched_messages
+            WHERE analysis_id = ANY(%s::uuid[])
+            """,
+            (selected_ids,),
+        ).fetchone()
+
+        packets = connection.execute(
+            """
+            SELECT COUNT(*) AS modbus_packet_count
+            FROM packet_summaries
+            WHERE analysis_id = ANY(%s::uuid[])
+              AND 'modbus' = ANY(protocols)
+            """,
+            (selected_ids,),
+        ).fetchone()
+
+    return {
+        "analysis_ids": selected_ids,
+        "scope": "selected_analyses",
+        "deduplication": "none",
+        "coverage": {
+            "protocol": "modbus_tcp",
+            "supported_function_codes": [1, 2, 3, 4, 5, 6, 15, 16, 22, 23],
+            "operation_model": "single_supported_message_per_frame",
+            "write_direction_detection": (
+                "explicit_request_reference_or_standard_tcp_port_502"
+            ),
+            "analyses": coverage,
+        },
+        "totals": {
+            **packets,
+            **operations,
+            **unmatched,
+        },
+    }
+
+def require_modbus_selection(connection, analysis_ids):
+    selected_ids = validate_analysis_selection(
+        connection,
+        analysis_ids,
+    )
+
+    modules = connection.execute(
+        """
+        SELECT
+            a.analysis_id,
+            c.original_filename AS capture_name,
+            m.status AS module_status,
+            m.module_version
+
+        FROM analyses a
+
+        JOIN captures c
+          ON c.capture_id = a.capture_id
+
+        LEFT JOIN analysis_modules m
+          ON m.analysis_id = a.analysis_id
+         AND m.module_name = 'modbus'
+
+        WHERE a.analysis_id = ANY(%s::uuid[])
+        """,
+        (selected_ids,),
+    ).fetchall()
+
+    unavailable = [
+        row
+        for row in modules
+        if (
+            row["module_status"] != "completed"
+            or row["module_version"] != MODBUS_API_MODULE_VERSION
+        )
+    ]
+
+    if unavailable:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    "Uma ou mais análises não têm resultados "
+                    "Modbus concluídos na versão exigida para "
+                    "as funções 1 a 6, 15, 16, 22 e 23. "
+                    "É necessário atualizar a extração ou "
+                    "executar o módulo atualizado."
+                ),
+                "required_module_version": MODBUS_API_MODULE_VERSION,
+                "analyses": [
+                    {
+                        "analysis_id": str(row["analysis_id"]),
+                        "capture_name": row["capture_name"],
+                        "module_status": (
+                            row["module_status"] or "not_run"
+                        ),
+                        "module_version": row["module_version"],
+                    }
+                    for row in unavailable
+                ],
+            },
+        )
+
+    return selected_ids
+
+@app.get("/modbus/operations")
+def list_combined_modbus_operations(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    function_code: int | None = Query(
+        default=None,
+        ge=1,
+        le=23,
+    ),
+    unit_id: int | None = Query(
+        default=None,
+        ge=0,
+        le=255,
+    ),
+    outcome: Literal[
+        "normal_response",
+        "exception_response",
+        "no_response_observed",
+        "ambiguous",
+    ] | None = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    supported_functions = {1, 2, 3, 4, 5, 6, 15, 16, 22, 23}
+
+    if (
+        function_code is not None
+        and function_code not in supported_functions
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Função não suportada. Valores permitidos: 1–6, 15, 16, 22 e 23.",
+        )
+        
+    with connect() as connection:
+        selected_ids = require_modbus_selection(
+            connection,
+            analysis_ids,
+        )
+
+        conditions = ["o.analysis_id = ANY(%s::uuid[])"]
+        parameters = [selected_ids]
+
+        if function_code is not None:
+            conditions.append("o.function_code = %s")
+            parameters.append(function_code)
+
+        if unit_id is not None:
+            conditions.append("o.unit_id = %s")
+            parameters.append(unit_id)
+
+        if outcome is not None:
+            conditions.append("o.outcome = %s")
+            parameters.append(outcome)
+
+        query = f"""
+            SELECT
+                o.operation_id,
+                o.analysis_id,
+                a.capture_id,
+                c.original_filename AS capture_name,
+
+                o.request_packet_number,
+                o.response_packet_number,
+                o.tcp_stream_id,
+                o.transaction_id,
+                o.unit_id,
+
+                host(o.client_ip) AS client_ip,
+                host(o.server_ip) AS server_ip,
+                o.client_port,
+                o.server_port,
+
+                o.function_code,
+
+                CASE o.function_code
+                    WHEN 1 THEN 'Read Coils'
+                    WHEN 2 THEN 'Read Discrete Inputs'
+                    WHEN 3 THEN 'Read Holding Registers'
+                    WHEN 4 THEN 'Read Input Registers'
+                    WHEN 5 THEN 'Write Single Coil'
+                    WHEN 6 THEN 'Write Single Register'
+                    WHEN 15 THEN 'Write Multiple Coils'
+                    WHEN 16 THEN 'Write Multiple Registers'
+                    WHEN 22 THEN 'Mask Write Register'
+                    WHEN 23 THEN 'Read/Write Multiple Registers'
+                END AS function_name,
+
+                CASE
+                    WHEN o.function_code = 23
+                        THEN 'read_write'
+                    WHEN o.function_code IN (5, 6, 15, 16, 22)
+                        THEN 'write'
+                    ELSE 'read'
+                END AS operation_category,
+
+                o.start_address,
+                o.quantity,
+
+                CASE
+                    WHEN o.function_code = 23 THEN NULL
+                    WHEN o.function_code IN (1, 2, 5, 15)
+                        THEN 'bits'
+                    ELSE 'registers'
+                END AS quantity_unit,
+
+                o.request_timestamp::text AS request_timestamp,
+                o.response_timestamp::text AS response_timestamp,
+                o.response_time_seconds::text
+                    AS response_time_seconds,
+
+                o.outcome,
+                o.exception_code,
+
+                o.register_values,
+                o.bit_values,
+
+                o.requested_value_raw,
+                o.echoed_value_raw,
+                
+                o.requested_bit_values,
+                o.requested_register_values,
+                o.echoed_start_address,
+                o.echoed_quantity,
+                o.requested_and_mask,
+                o.requested_or_mask,
+                o.echoed_mask_address,
+                o.echoed_and_mask,
+                o.echoed_or_mask,
+                o.read_start_address,
+                o.read_quantity,
+                o.write_start_address,
+                o.write_quantity,
+                o.requested_write_register_values,
+                o.returned_read_register_values,
+
+                CASE
+                    WHEN o.function_code = 5 THEN
+                        CASE o.requested_value_raw
+                            WHEN 0 THEN false
+                            WHEN 65280 THEN true
+                            ELSE NULL
+                        END
+                    ELSE NULL
+                END AS requested_coil_state,
+
+                CASE
+                    WHEN o.function_code = 5 THEN
+                        CASE o.echoed_value_raw
+                            WHEN 0 THEN false
+                            WHEN 65280 THEN true
+                            ELSE NULL
+                        END
+                    ELSE NULL
+                END AS echoed_coil_state,
+
+                o.correlation_method,
+                o.warnings
+
+            FROM modbus_operations o
+
+            JOIN analyses a
+              ON a.analysis_id = o.analysis_id
+
+            JOIN captures c
+              ON c.capture_id = a.capture_id
+
+            WHERE {" AND ".join(conditions)}
+
+            ORDER BY
+                o.request_timestamp,
+                o.analysis_id,
+                o.request_packet_number
+
+            LIMIT %s
+            OFFSET %s
+        """
+
+        parameters.extend([limit + 1, offset])
+
+        rows = connection.execute(
+            query,
+            parameters,
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_ids": selected_ids,
+        "supported_function_codes": [1, 2, 3, 4, 5, 6, 15, 16, 22, 23],
+        "scope": "selected_analyses",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+@app.get("/modbus/unmatched")
+def list_combined_modbus_unmatched(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    with connect() as connection:
+        selected_ids = require_modbus_selection(
+            connection,
+            analysis_ids,
+        )
+
+        rows = connection.execute(
+            """
+            SELECT
+                u.analysis_id,
+                a.capture_id,
+                c.original_filename AS capture_name,
+
+                u.packet_number,
+                p.timestamp::text AS timestamp,
+
+                host(p.src_ip) AS source,
+                host(p.dst_ip) AS destination,
+                p.src_port,
+                p.dst_port,
+
+                d.extracted_fields -> 'mbtcp.trans_id'
+                    AS transaction_ids,
+
+                d.extracted_fields -> 'mbtcp.unit_id'
+                    AS unit_ids,
+
+                d.extracted_fields -> 'modbus.func_code'
+                    AS function_codes,
+
+                u.message_type,
+                u.reason,
+                u.diagnostic
+
+            FROM modbus_unmatched_messages u
+
+            JOIN analyses a
+              ON a.analysis_id = u.analysis_id
+
+            JOIN captures c
+              ON c.capture_id = a.capture_id
+
+            JOIN packet_summaries p
+              ON p.analysis_id = u.analysis_id
+             AND p.packet_number = u.packet_number
+
+            JOIN packet_details d
+              ON d.analysis_id = u.analysis_id
+             AND d.packet_number = u.packet_number
+
+            WHERE u.analysis_id = ANY(%s::uuid[])
+
+            ORDER BY
+                p.timestamp,
+                u.analysis_id,
+                u.packet_number
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (selected_ids, limit + 1, offset),
+        ).fetchall()
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_ids": selected_ids,
+        "scope": "unmatched_or_unsupported_frames",
+        "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
