@@ -27,8 +27,10 @@ O utilizador prefere:
 - Atualização do documento MD ao fechar um checkpoint completo.
 
 IMPORTANTE:
-O próximo trabalho NÃO é uma função Modbus nova nem uma página nova.
-É concluir a integração da fila e recuperação dos módulos no worker.
+A integração da fila e recuperação dos módulos no worker está
+implementada e aprovada no âmbito descrito em docs/checkpoint.md.
+Ler esse checkpoint antes deste documento; as secções 10–12 abaixo
+são históricas. O próximo passo está na secção 12.
 
 ---
 
@@ -63,8 +65,14 @@ Projeto atual:
 Projeto/protótipo anterior:
 ~/OT-tool
 
-O PostgreSQL continua gerido pelo Compose em:
-~/OT-tool/docker-compose.yml
+O PostgreSQL é gerido pelo Compose do próprio projeto:
+~/OT-V2/docker-compose.yml
+
+O Compose contém apenas o serviço postgres (MongoDB e Redis foram
+removidos por não serem usados). Antes, o PostgreSQL era gerido pelo
+Compose de ~/OT-tool; esse diretório não existe na instalação atual.
+Um volume novo começa vazio: aplicar as migrações de backend/sql/
+por ordem numérica.
 
 Base:
 ot_pcap
@@ -103,7 +111,7 @@ A fila atual usa PostgreSQL.
 
 ```bash
 sudo systemctl start docker
-cd ~/OT-tool
+cd ~/OT-V2
 sudo docker compose up -d postgres
 ```
 
@@ -164,7 +172,8 @@ Limitações:
 - Sem restrição única global do hash.
 - Reutilização de análise não considera sempre cobertura/versão.
 - Botão “Analisar novamente” foi adiado pelo utilizador.
-- Limpeza pendente ainda sem executor automático completo.
+- Limpezas pendentes repetidas automaticamente pelo worker
+  (ver docs/checkpoint.md, secção 13).
 
 ### Pacotes
 
@@ -192,6 +201,11 @@ Limitações:
 - Sem correção de relógios.
 - Lista atualmente limitada a 100 conteúdos.
 - Aplicar seleção recarrega a página.
+- Capturas eliminadas (ou sem análise concluída) são retiradas
+  automaticamente da seleção: o seletor recarrega uma vez sem elas e
+  mostra um aviso (parâmetro temporário selecao_removida). Só com a
+  lista completa (≤100); acima disso mantém-se o aviso anterior.
+  Corrigido e confirmado pelo utilizador em 2026-11-30.
 
 ---
 
@@ -376,7 +390,7 @@ Isto fecha a janela entre concluir a ingestão e registar o módulo.
 
 ---
 
-## 10. Recuperação de módulos — trabalho atual
+## 10. Recuperação de módulos — histórico (ver docs/checkpoint.md)
 
 ### Esquema
 
@@ -495,11 +509,12 @@ Comportamento atual testado:
 - Preserva módulos ativos e registos sem lease/ciclo.
 - Pode restringir por analysis_ids e module_names.
 
-A recuperação de módulos AINDA NÃO está ligada globalmente ao worker.
+Atualização: a recuperação de módulos já está ligada globalmente ao
+worker (WorkerScheduler + ModuleQueueConsumer). Ver docs/checkpoint.md.
 
 ---
 
-## 11. Último teste executado — aprovado
+## 11. Teste da recuperação de módulos — aprovado (histórico)
 
 Comando:
 
@@ -529,77 +544,26 @@ antes de FOR UPDATE OF m SKIP LOCKED.
 
 ---
 
-## 12. Próximo passo EXATO
+## 12. Próximo passo
 
-Integrar a fila de módulos no worker.
+O plano antigo desta secção (integrar a fila de módulos no worker)
+foi concluído; ver docs/checkpoint.md, secções 3 e 7.
 
-Antes de alterar, inspecionar a versão atual de:
+A validação de --continuous e de dois workers globais concorrentes
+foi aprovada em 2026-11-30; ver docs/checkpoint.md, secção 12.
 
-- backend/worker.py
-- backend/module_runner.py
-- backend/module_recovery.py
-- backend/compute_modbus.py
+A limpeza automática dos ficheiros de capturas eliminadas foi
+implementada e aprovada em 2026-11-30; ver docs/checkpoint.md,
+secção 13.
 
-Principalmente:
-- run_modbus_analysis()
-- main()
-- claim_job()
-- ingest()
-- ciclo contínuo do worker
+Próximo passo proposto (1b): política de eliminação de capturas com
+módulos queued/processing (DELETE /captures só verifica analyses).
+Depois: página Dispositivos (ver "Funcionalidades da V1 em falta").
 
-### Objetivos
-
-1. Recuperar módulos expirados apenas de tipos conhecidos:
-   inicialmente modbus.
-2. Procurar módulos queued elegíveis.
-3. Executar com from_queue=True.
-4. Respeitar versão, atraso e limite do ciclo.
-5. Preservar execution_cycle_id.
-6. Não executar TShark nem reimportar pacotes para repetir Modbus.
-7. Evitar que a chamada imediata atual use o modo manual e crie
-   um novo ciclo após a ingestão.
-8. Definir uma ordem de processamento que não deixe módulos
-   permanentemente à espera sob carga contínua de uploads.
-9. Não executar módulos desconhecidos nem versões incompatíveis
-   silenciosamente.
-10. Testar antes de ativar globalmente.
-
-### Atenção ao estado atual do worker
-
-A última versão conhecida ainda chama run_modbus_analysis()
-imediatamente depois da ingestão.
-
-Essa chamada provavelmente continua no modo manual.
-
-Deve ser revista e adaptada para consumir o ciclo queued,
-ou substituída por um consumidor de módulos.
-
-NÃO basta acrescentar recuperação sem adaptar a execução:
-isso poderia reiniciar ciclos e contornar os limites.
-
-### Testes seguintes
-
-- Fila executa Modbus sem alterar os pacotes.
-- Reserva concorrente não executa o mesmo módulo duas vezes.
-- Interrupção real durante módulo.
-- Lease expira após morte do processo.
-- Worker recupera apenas o módulo.
-- attempt_count da ingestão permanece igual.
-- Quantidades de resumos/detalhes permanecem iguais.
-- cycle_attempt_count aumenta.
-- execution_cycle_id permanece igual.
-- Resultados e completed confirmados atomicamente.
-- Limite do ciclo respeitado.
-- Versões incompatíveis não executadas.
-- Registos antigos não recuperados sem política explícita.
-
-Depois:
-- Testar concorrência real e interrupção durante COPY.
-- Regressão.
-- Documento MD completo.
-- Checkpoint Git.
-
-A etapa global de recuperação ainda NÃO está concluída.
+Outros candidatos (secção 17):
+- Sobreposição real de dois COPY / ingestões simultâneas.
+- Persistir e analisar diagnósticos TShark.
+- Reduzir memória do cálculo Modbus.
 
 ---
 
@@ -623,8 +587,12 @@ tools/validate_module_queue.py
 Não executar testes temporários queued/expired com workers ativos
 sem analisar a interferência da recuperação global.
 
-Análise de referência usada nos testes:
-ef2bf6ca-1fd8-4218-bd87-e658d5216597
+Análise de referência usada nos testes (instalação atual):
+d0962fc8-8ab7-4497-be68-a8dca32df526
+
+Criada a partir de tests/fixtures/modbus_fc23_validation.pcap
+(python -m tools.create_modbus_fc23_validation). A referência antiga
+ef2bf6ca-1fd8-4218-bd87-e658d5216597 pertencia à instalação anterior.
 
 É uma análise sintética FC23:
 - 15 pacotes.
@@ -683,9 +651,10 @@ Não alterar versões diretamente na base para contornar isso.
 017_modbus_read_write_registers.sql
 018_execution_recovery.sql
 019_module_execution_cycles.sql
+020_capture_cleanup_retries.sql
 ```
 
-018 e 019 já foram aplicadas.
+018, 019 e 020 já foram aplicadas na instalação atual.
 
 Não voltar a executá-las sem consultar o esquema.
 
@@ -699,7 +668,7 @@ O histórico ainda precisa de consolidação.
 ### PostgreSQL
 
 ```bash
-cd ~/OT-tool
+cd ~/OT-V2
 
 sudo docker compose exec postgres \
   psql -U ot_app -d ot_pcap -c '\dt'
@@ -749,9 +718,7 @@ Não incluir .env, passwords, PCAPs reais ou resultados sensíveis.
 
 ### Robustez/desempenho
 
-- Finalizar integração da recuperação de módulos.
-- Concorrência real entre workers.
-- Interrupção durante COPY.
+- Duas ingestões completas e dois COPY simultâneos.
 - Persistir diagnósticos TShark.
 - Limites CPU/memória/disco.
 - Capturas grandes e medições.
@@ -766,7 +733,6 @@ Não incluir .env, passwords, PCAPs reais ou resultados sensíveis.
 - Pesquisa/paginação acima de 100 capturas.
 - Reutilização conforme cobertura e versão.
 - Recuperar acompanhamento após refresh.
-- Limpezas de ficheiros pendentes automáticas.
 - Consolidar duplicados históricos.
 - Carregar páginas React a pedido.
 - Otimizar bundle com medições.
@@ -781,6 +747,117 @@ Não incluir .env, passwords, PCAPs reais ou resultados sensíveis.
 
 Existem protótipos anteriores de inventário, ARP, OUI e comunicações,
 ainda sem integração completa nas páginas OT-V2.
+
+### Funcionalidades da V1 em falta na V2
+
+Levantamento feito em 2026-11-30 a partir de
+~/OT/OT-Pcap-Analyzer (V1, Streamlit, app.py) comparado com os
+endpoints e páginas atuais da V2.
+
+#### 1. Carregamento
+
+- Upload de vários ficheiros numa só ação (V2: um por pedido).
+- Upload de CSV (V2: só PCAP/PCAPNG). Contorna o TShark e a
+  preservação de evidências; provavelmente não adequado à V2.
+
+#### 2. Pacotes e filtros
+
+- Filtros: protocolo (seleção múltipla), intervalo de tamanho,
+  origem e destino.
+- Estatísticas da seleção filtrada: intervalo temporal, tamanhos e
+  distribuição de protocolos.
+- Escolha das colunas visíveis.
+
+#### 3. Painel de análise
+
+- Distribuição de tamanhos de pacote.
+- Protocolos mais frequentes. A V1 identifica protocolos OT por
+  porta/EtherType: DNP3, S7comm, BACnet, EtherNet/IP, IEC-104,
+  OPC UA e Profinet.
+- Estatísticas de acessos HTTP/HTTPS (hosts) e DNS (nomes
+  consultados).
+- Top-10 de hosts por volume, fluxo temporal e tráfego por IP.
+- Tráfego interno/externo: o utilizador indica um IP ou rede
+  interna; mostra entrada/saída interna vs externa e os IPs fora do
+  filtro.
+
+#### 4. Inventário de dispositivos
+
+- MAC → fabricante (OUI IEEE), com os IPs associados a cada MAC.
+  O esquema V2 já tem mac_vendor_prefixes, mac_vendor_sources e
+  arp_observations, ainda sem utilização.
+- Estimativa do sistema operativo por TTL e classe de fabricante
+  DHCP.
+- Indícios de firmware/versões (HTTP, SNMP, Modbus, EtherNet/IP,
+  FTP, Telnet, VNC, S7comm, BACnet, SSDP, SNI TLS).
+- Correspondência com software conhecido e verificação de fim de
+  vida (serviço online endoflife.date).
+- Tráfego de fornecedores AV/EDR (DNS e SNI TLS).
+
+#### 5. Segurança
+
+- Alertas com severidade: ARP spoofing, escritas Modbus, comandos
+  de controlo S7comm/FINS, acesso remoto, fieldbus sem
+  autenticação, varrimento de portas, protocolos em texto claro,
+  HTTP sem cifra.
+- Credenciais expostas: FTP, Telnet, HTTP Basic Auth.
+- Pesquisa de CVE na API NVD para as versões detetadas.
+- Deteção de Active Directory: protocolos por IP, dialeto SMB
+  (SMBv1 crítico), NTLMv1/NTLMv2, operações LDAP (simple bind).
+
+#### 6. Topologia
+
+- Grafo interativo de comunicações, com mínimo de pacotes, filtro
+  por IP/rede e ligações de entrada/saída do nó selecionado.
+  A tabela communications já existe na V2, sem utilização.
+
+#### 7. Mapa (Geoplots)
+
+- Geolocalização de IPs externos (GeoLite2 local) num mapa.
+  Pouco útil em capturas OT, normalmente só com endereços privados.
+
+#### 8. Relatórios e exportação — ADIADO
+
+- Relatório PDF completo da análise.
+- Exportação PDF por tabela (dispositivos, firmware, AV/EDR,
+  alertas, credenciais, CVE, AD, LDAP, operações/exceções Modbus).
+- Exportação CSV.
+
+Mantido apenas como registo. O utilizador decidiu não implementar
+exportação PDF/CSV por agora; não incluir no planeamento sem nova
+indicação.
+
+#### 9. Outros
+
+- Página inicial explicativa sobre ficheiros PCAP.
+- Persistência de sessão (desnecessária na V2: resultados na base).
+
+#### Já cobertos pela V2 (com maior profundidade)
+
+Upload e gestão de capturas, vista individual/combinada, tabelas de
+origens/destinos, distribuição de protocolos e Modbus (a V1 só tem
+contagem de funções, endereços e exceções; a V2 tem correlação,
+resultados, valores e frames para investigação).
+
+#### Divergências com os princípios da V2
+
+Não copiar diretamente; redesenhar:
+
+- Alertas de severidade: a V1 classifica escrita Modbus como
+  "High" e comandos S7/FINS como alertas. Na V2 não se infere
+  ataque a partir de escrita; apresentar como observações neutras.
+- Chamadas externas (NVD, endoflife.date) enviam nomes/versões de
+  software para serviços externos e quebram a análise passiva e
+  offline. Só como opção explícita ou com dados locais.
+
+#### Ordem sugerida
+
+1. Página Dispositivos: MAC → fabricante + ARP (tabelas já
+   existem; passivo e offline).
+2. Filtros na tabela de pacotes (backend primeiro).
+3. Comunicações/topologia (tabela communications existente).
+4. Observações de segurança, com redação neutra.
+5. Protocolos OT além de Modbus.
 
 ### Produção
 
@@ -821,9 +898,10 @@ Não equivale a:
 
 ## Mensagem sugerida para retomar
 
-"Lê CONTEXTO_RETOMA.md e inspeciona o código fornecido.
-O último teste aprovado foi validate_module_recovery com contagem
-por ciclo. Quero continuar a integração da fila e recuperação
-dos módulos no worker, sem repetir a ingestão.
-Antes de propor alterações, confirma o comportamento atual
-de worker.py, module_runner.py e module_recovery.py."
+"Lê docs/checkpoint.md e depois CONTEXTO_RETOMA.md, e inspeciona o
+código atual. A fila e recuperação dos módulos já estão integradas
+no worker. Quero validar o modo --continuous e dois workers globais
+concorrentes com tools/validate_worker_continuous.py e
+tools/validate_worker_two_continuous.py. Antes de alterar
+transações, bloqueios, tokens, leases ou ciclos, confirma o
+comportamento atual do código."

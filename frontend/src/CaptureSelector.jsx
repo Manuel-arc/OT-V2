@@ -13,7 +13,36 @@ import {
   Typography,
 } from "@mui/material";
 
+// Parâmetro temporário: indica quantas análises foram retiradas
+// automaticamente da seleção. Não é propagado pela navegação.
+const PRUNED_PARAM = "selecao_removida";
+
+function selectionHref(analysisIds, prunedCount) {
+  const currentParams = new URLSearchParams(window.location.search);
+  const params = new URLSearchParams();
+  const view = currentParams.get("view");
+
+  if (view) {
+    params.set("view", view);
+  }
+
+  for (const id of [...new Set(analysisIds)].sort()) {
+    params.append("analysis_ids", id);
+  }
+
+  if (prunedCount > 0) {
+    params.set(PRUNED_PARAM, String(prunedCount));
+  }
+
+  const query = params.toString();
+
+  return query ? `/?${query}` : "/";
+}
+
 export default function CaptureSelector({ selectedAnalysisIds }) {
+  const prunedCount = Number(
+    new URLSearchParams(window.location.search).get(PRUNED_PARAM) ?? 0,
+  );
   const [captures, setCaptures] = useState([]);
   const [draftIds, setDraftIds] = useState(selectedAnalysisIds);
   const [loading, setLoading] = useState(true);
@@ -48,6 +77,31 @@ export default function CaptureSelector({ selectedAnalysisIds }) {
           throw new Error("Resposta inesperada da API.");
         }
 
+        // Capturas eliminadas (nesta ou noutra janela) continuam no
+        // endereço. Com a lista completa, retirá-las e recarregar uma vez
+        // para que as tabelas não consultem análises inexistentes.
+        // Com mais de 100 capturas, uma ausência pode ser só truncagem:
+        // nesse caso mantém-se o aviso existente.
+        if (!controller.signal.aborted && data.has_more !== true) {
+          const listedIds = new Set(
+            data.items
+              .filter(
+                (capture) =>
+                  capture.analysis_status === "completed" &&
+                  capture.analysis_id,
+              )
+              .map((capture) => capture.analysis_id),
+          );
+          const kept = selectedAnalysisIds.filter((id) => listedIds.has(id));
+
+          if (kept.length < selectedAnalysisIds.length) {
+            window.location.replace(
+              selectionHref(kept, selectedAnalysisIds.length - kept.length),
+            );
+            return;
+          }
+        }
+
         if (!controller.signal.aborted) {
           setCaptures(data.items);
           setHasMore(data.has_more === true);
@@ -66,7 +120,9 @@ export default function CaptureSelector({ selectedAnalysisIds }) {
     loadCaptures();
 
     return () => controller.abort();
-  }, [refresh]);
+    // selectedAnalysisIds vem do endereço (constante do módulo App):
+    // a referência não muda durante a página.
+  }, [refresh, selectedAnalysisIds]);
 
   const available = captures.filter(
     (capture) =>
@@ -98,20 +154,7 @@ export default function CaptureSelector({ selectedAnalysisIds }) {
   }
 
   function applySelection() {
-    const currentParams = new URLSearchParams(window.location.search);
-    const params = new URLSearchParams();
-
-    if (currentParams.get("view") === "modbus") {
-      params.set("view", "modbus");
-    }
-
-    for (const id of [...new Set(draftIds)].sort()) {
-      params.append("analysis_ids", id);
-    }
-
-    const query = params.toString();
-
-    window.location.assign(query ? `/?${query}` : "/");
+    window.location.assign(selectionHref(draftIds, 0));
   }
 
   return (
@@ -211,6 +254,16 @@ export default function CaptureSelector({ selectedAnalysisIds }) {
             )}
             {" · "}Clica em Aplicar seleção para atualizar as tabelas.
           </Typography>
+        )}
+
+        {prunedCount > 0 && (
+          <Alert severity="info">
+            {prunedCount === 1
+              ? "Uma captura da seleção já não está disponível "
+                + "(eliminada ou sem análise concluída) e foi retirada."
+              : `${prunedCount} capturas da seleção já não estão disponíveis `
+                + "(eliminadas ou sem análise concluída) e foram retiradas."}
+          </Alert>
         )}
 
         {error && <Alert severity="error">{error}</Alert>}

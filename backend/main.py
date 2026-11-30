@@ -20,6 +20,16 @@ from fastapi import FastAPI, HTTPException, Query
 import psycopg
 from psycopg.rows import dict_row
 
+from .capture_cleanup import (
+    COMPLETED as CLEANUP_COMPLETED,
+    FAILED as CLEANUP_FAILED,
+    CleanupPolicy,
+    UnsafeCapturePath,
+    attempt_cleanup,
+    get_capture_directory,
+    managed_capture_path as _managed_capture_path,
+)
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
@@ -38,6 +48,8 @@ SortOrder = Literal[
 ]
 
 PROTOCOL_SQL = "COALESCE(primary_protocol, 'unknown')"
+
+CAPTURE_CLEANUP_POLICY = CleanupPolicy.from_env()
 
 
 def connect():
@@ -519,19 +531,6 @@ CAPTURE_SIGNATURES = {
     # PCAPNG: Section Header Block.
     b"\x0a\x0d\x0d\x0a": "pcapng",
 }
-
-
-def get_capture_directory():
-    directory = Path(
-        os.getenv("CAPTURES_DIR", "./data/captures")
-    ).expanduser()
-
-    if not directory.is_absolute():
-        directory = PROJECT_ROOT / directory
-
-    directory.mkdir(parents=True, exist_ok=True)
-
-    return directory.resolve()
 
 
 @app.post("/captures", status_code=201)
@@ -1482,130 +1481,41 @@ def list_captures(
 
 def managed_capture_path(storage_path):
     """
-    Aceitar apenas ficheiros geridos pela pasta de uploads OT-V2.
-    Não apagar automaticamente capturas antigas noutras pastas.
+    Validação partilhada (backend/capture_cleanup.py), convertida em
+    HTTP 409 com a mesma mensagem segura apresentada anteriormente.
     """
 
-    if not storage_path:
-        raise HTTPException(
-            status_code=409,
-            detail="A captura não tem um ficheiro original registado.",
-        )
+    try:
+        return _managed_capture_path(storage_path)
+    except UnsafeCapturePath as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    root = get_capture_directory()
-    path = Path(storage_path).expanduser()
-
-    if not path.is_absolute():
-        raise HTTPException(
-            status_code=409,
-            detail="A localização do ficheiro precisa de revisão.",
-        )
-
-    if path.is_symlink():
-        raise HTTPException(
-            status_code=409,
-            detail="Não é permitida a eliminação de ligações simbólicas.",
-        )
-
-    resolved = path.resolve()
-
-    if resolved == root or not resolved.is_relative_to(root):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "O ficheiro está fora da pasta de uploads OT-V2. "
-                "A eliminação requer revisão manual."
-            ),
-        )
-
-    if resolved.exists() and not resolved.is_file():
-        raise HTTPException(
-            status_code=409,
-            detail="A localização não corresponde a um ficheiro.",
-        )
-
-    return resolved
 
 def cleanup_capture_file(deletion_id):
     """
-    Executar uma tarefa de limpeza.
+    Primeira tentativa de limpeza, logo após a eliminação.
 
-    Se o ficheiro já não existir, a limpeza também é considerada
-    concluída. Uma tarefa pendente pode ser repetida.
+    Se falhar temporariamente, a tarefa fica pendente e o worker
+    repete-a automaticamente com atraso crescente.
+
+    Devolve o estado apresentado ao cliente:
+    completed, pending ou failed (revisão manual).
     """
 
     with connect() as connection:
-        job = connection.execute(
-            """
-            SELECT deletion_id, storage_path, status
-            FROM capture_file_deletions
-            WHERE deletion_id = %s
-            FOR UPDATE
-            """,
-            (deletion_id,),
-        ).fetchone()
-
-        if job is None:
-            raise ValueError("Tarefa de eliminação não encontrada")
-
-        if job["status"] == "completed":
-            return True
-
-        try:
-            path = managed_capture_path(job["storage_path"])
-
-            # Verificação adicional antes de apagar do disco.
-            referenced = connection.execute(
-                """
-                SELECT 1
-                FROM captures
-                WHERE storage_path = %s
-                LIMIT 1
-                """,
-                (str(path),),
-            ).fetchone()
-
-            if referenced is not None:
-                connection.execute(
-                    """
-                    UPDATE capture_file_deletions
-                    SET error_summary =
-                        'Ficheiro ainda referenciado por outra captura'
-                    WHERE deletion_id = %s
-                    """,
-                    (deletion_id,),
-                )
-                return False
-
-            path.unlink(missing_ok=True)
-
-        except (OSError, HTTPException) as exc:
-            # Não expor caminhos ou detalhes técnicos ao frontend.
-            connection.execute(
-                """
-                UPDATE capture_file_deletions
-                SET error_summary = %s
-                WHERE deletion_id = %s
-                """,
-                (
-                    f"Limpeza pendente: {type(exc).__name__}",
-                    deletion_id,
-                ),
-            )
-            return False
-
-        connection.execute(
-            """
-            UPDATE capture_file_deletions
-            SET status = 'completed',
-                completed_at = now(),
-                error_summary = NULL
-            WHERE deletion_id = %s
-            """,
-            (deletion_id,),
+        outcome = attempt_cleanup(
+            connection,
+            deletion_id,
+            CAPTURE_CLEANUP_POLICY,
         )
 
-    return True
+    if outcome == CLEANUP_COMPLETED:
+        return "completed"
+
+    if outcome == CLEANUP_FAILED:
+        return "failed"
+
+    return "pending"
 
 @app.delete("/captures/{capture_id}")
 def delete_capture(capture_id: UUID, response: Response):
@@ -1699,20 +1609,18 @@ def delete_capture(capture_id: UUID, response: Response):
     # A transação SQL já foi confirmada.
     # ON DELETE CASCADE remove análises e resultados associados.
     try:
-        file_removed = cleanup_capture_file(deletion_id)
+        cleanup_status = cleanup_capture_file(deletion_id)
     except psycopg.Error:
-        # A tarefa permanece registada para nova tentativa.
-        file_removed = False
+        # A tarefa permanece registada; o worker repete-a.
+        cleanup_status = "pending"
 
-    response.status_code = 200 if file_removed else 202
+    response.status_code = 200 if cleanup_status == "completed" else 202
 
     return {
         "capture_id": capture_id,
         "original_filename": capture["original_filename"],
         "database_deleted": True,
-        "file_cleanup_status": (
-            "completed" if file_removed else "pending"
-        ),
+        "file_cleanup_status": cleanup_status,
         "deletion_id": deletion_id,
     }
 

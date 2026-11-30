@@ -61,7 +61,7 @@ def validate():
     print("Estrutura da ingestão: OK — chamada imediata Modbus removida")
 
     def run_case(name, scheduler, *, ingestion_result=False,
-                 module_result=False, expected_order,
+                 module_result=False, cleanup_result=False, expected_order,
                  expected_return=None, expected_errors=(), did_work=False):
         events = []
         connections = []
@@ -89,12 +89,27 @@ def validate():
                 raise module_result
             return module_result
 
-        # O main() real e process_modules_once() real são exercitados.
+        def sweep(connection, policy, *, batch_size, **kwargs):
+            check(not kwargs,
+                  "A limpeza global recebeu uma restrição inesperada")
+            check(connection in connections and not connection.closed,
+                  "A limpeza não recebeu a sua ligação independente")
+            check(policy is worker.CAPTURE_CLEANUP_POLICY
+                  and batch_size == worker.CAPTURE_CLEANUP_BATCH_SIZE,
+                  "A limpeza não recebeu a configuração do worker")
+            events.append("cleanup")
+            if isinstance(cleanup_result, BaseException):
+                raise cleanup_result
+            return cleanup_result
+
+        # O main(), process_modules_once() e process_cleanup_once() reais
+        # são exercitados.
         # Apenas os executores/IO são substituídos; não há SQL nem fixtures.
         with patch.object(worker, "WORKER_SCHEDULER", scheduler), \
              patch.object(worker, "connect", fake_connect), \
              patch.object(worker, "process_ingestion_job", ingest_one), \
              patch.object(worker, "process_module_queue", consume_modules), \
+             patch.object(worker, "sweep_pending", sweep), \
              patch.object(worker, "run_modbus_analysis", forbidden), \
              patch.object(worker, "claim_job", forbidden), \
              patch.object(worker, "extract", forbidden), \
@@ -119,12 +134,16 @@ def validate():
         observed_order = [event for event in events if event in ("modules", "ingestion")]
         check(observed_order == list(expected_order),
               f"{name}: ordem incorreta: {events}")
-        check(len(connections) == 1 and connections[0].closed,
-              f"{name}: ligação fictícia não foi fechada")
+        # Uma ligação para os módulos e outra, independente, para a limpeza.
+        check(len(connections) == 2
+              and all(connection.closed for connection in connections),
+              f"{name}: ligações fictícias não foram fechadas")
         module_index = events.index("modules")
         check(events[module_index - 1] == "open"
               and events[module_index + 1] == "close",
               f"{name}: contexto de módulos incorreto: {events}")
+        check(events[-3:] == ["open", "cleanup", "close"],
+              f"{name}: limpeza não foi a última fila: {events}")
         print(f"{name}: OK")
 
     scheduler = WorkerScheduler()
@@ -173,6 +192,20 @@ def validate():
              ingestion_result=True, module_result=None,
              expected_order=("modules", "ingestion"),
              expected_errors=(("modules", TypeError),), did_work=True)
+
+    run_case("Só limpeza de ficheiros", WorkerScheduler(),
+             cleanup_result=True, expected_order=("modules", "ingestion"),
+             expected_return=True)
+
+    run_case("Limpeza falha depois das filas principais", WorkerScheduler(),
+             ingestion_result=True, cleanup_result=ExpectedFailure("cleanup"),
+             expected_order=("modules", "ingestion"),
+             expected_errors=(("cleanup", ExpectedFailure),), did_work=True)
+
+    run_case("Módulo falha, limpeza ainda é tentada", WorkerScheduler(),
+             module_result=ExpectedFailure("module"), cleanup_result=True,
+             expected_order=("modules", "ingestion"),
+             expected_errors=(("modules", ExpectedFailure),), did_work=True)
 
     # Uma interrupção do operador não deve iniciar trabalho adicional.
     calls = []

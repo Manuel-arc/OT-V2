@@ -6,7 +6,7 @@
 
 **Estado técnico:** integração da fila e recuperação Modbus no worker implementada e aprovada no âmbito da regressão abaixo.
 
-**Estado do checkpoint Git:** pendente de revisão do diff, atualização dos documentos de retoma e confirmação do commit pelo operador.
+**Estado do checkpoint Git:** código incluído no commit `08bcced`. Documentos de retoma atualizados posteriormente.
 
 Este documento baseia-se no código exportado, nas alterações entregues nesta conversa e nos outputs de execução fornecidos pelo operador. A regressão foi executada na instalação do operador, não no ambiente isolado do assistente. O fuso horário dos logs de terminal não foi confirmado.
 
@@ -221,8 +221,7 @@ A expiração inicial de A foi injetada por SQL; a morte real foi validada noutr
 
 Não marcar como aprovados sem novos testes:
 
-- Modo CLI `--continuous`, incluindo polling prolongado e backoff no processo real.
-- Dois workers globais completos em execução concorrente.
+- ~~Modo CLI `--continuous`~~ e ~~dois workers globais concorrentes~~: aprovados em 2026-11-30, no âmbito descrito na secção 12. Continuam por testar: soak test/polling prolongado, SIGTERM e paragem com trabalho ativo.
 - Duas ingestões completas simultâneas e dois COPY simultâneos.
 - Latência/equidade sob carga sustentada, reinícios frequentes e muitas capturas.
 - Quedas/reinícios do PostgreSQL, partições de rede ou confirmação de commit ambígua.
@@ -234,7 +233,7 @@ Pendências conhecidas mantidas:
 - TShark continua a emitir diagnóstico no ensaio global. O output agregado não identifica a causa nem demonstra correção do aviso histórico falco-events.so/libgrpc++.
 - Persistir e analisar os diagnósticos TShark.
 - Limites de recursos, redução de memória do cálculo Modbus e medições de escala.
-- Executor automático de limpezas pendentes e política de eliminação perante módulos queued/processing.
+- ~~Executor automático de limpezas pendentes~~ (implementado, secção 13). Mantém-se: política de eliminação perante módulos queued/processing.
 - Reutilização por cobertura/versão, duplicados históricos e migrações consolidadas.
 - Autenticação/autorização, isolamento por projeto/utilizador, permissões mínimas da base, backups, monitorização e quotas.
 - Limitações Modbus já documentadas: uma mensagem suportada por frame, reassemblagem complexa parcial, direção de certas operações dependente da porta 502 e operation_id regenerados.
@@ -243,7 +242,7 @@ Não inferir ataque a partir de escrita, autorização a partir de resposta norm
 
 ## 9. Operação e testes
 
-Projeto local: `~/OT-V2`. PostgreSQL continua gerido pelo Compose externo de `~/OT-tool`, segundo o contexto fornecido.
+Projeto local: `~/OT-V2`. PostgreSQL gerido pelo `docker-compose.yml` do próprio projeto (atualização posterior ao checkpoint; antes era o Compose de `~/OT-tool`).
 
 - Reiniciar o worker depois de alterar código; não manter processos antigos ativos.
 - `python3 -m backend.worker` já tenta as duas filas globalmente, mesmo sem `--continuous`.
@@ -273,4 +272,75 @@ Integrate PostgreSQL module queue and recovery into worker
 
 ## 11. Mensagem de retoma sugerida
 
-> Lê o checkpoint da fila e recuperação de módulos e os documentos de estado atualizados. A regressão fornecida aprovou 71 unitários Modbus e 21 validadores, incluindo main() real, concorrência de reservas e SIGKILL durante cada COPY. A integração está validada nesse âmbito; não tratar --continuous, dois workers globais, ingestões completas simultâneas ou escala como aprovados. Inspeciona o código atual antes de alterar transações, bloqueios, tokens, leases ou ciclos. Confirma o estado documental e o hash do checkpoint Git antes de iniciar a próxima funcionalidade.
+> Lê o checkpoint da fila e recuperação de módulos, incluindo a secção 12 (validação de --continuous e dois workers em 2026-11-30). Não tratar ingestões completas simultâneas com sobreposição de COPY, soak test, SIGTERM ou escala como aprovados. Inspeciona o código atual antes de alterar transações, bloqueios, tokens, leases ou ciclos.
+
+## 12. Validação adicional — `--continuous` e dois workers (2026-11-30)
+
+Executada pelo assistente na instalação local do operador, após reinstalação do ambiente.
+
+### Ambiente
+
+- PostgreSQL 17 pelo `docker-compose.yml` do projeto, volume novo `ot-v2_postgres_data`.
+- Migrações 001–019 aplicadas por ordem numérica numa base vazia, sem erros.
+- `.env` novo com password gerada aleatoriamente (a password antiga do `.env.example` foi substituída por um marcador).
+- Python 3.13, `.venv` com `requirements.txt`; TShark do sistema.
+
+### Análise de referência desta instalação
+
+`d0962fc8-8ab7-4497-be68-a8dca32df526` (captura `850160e5-1d99-41c5-a6e7-7f051c22f53f`).
+
+Criada a partir de `tests/fixtures/modbus_fc23_validation.pcap`, gerado por `python -m tools.create_modbus_fc23_validation` (não confundir com `create_modbus_fc23_fixture`, que gera apenas 9 frames e uma operação). Upload pela API, pedido de análise e duas passagens de `python -m backend.worker`: 15 pacotes; 3 operações FC23 (normal, exceção, ambígua); 1 frame não associado.
+
+A referência anterior `ef2bf6ca-…` pertence à instalação antiga e não existe nesta base.
+
+### Resultados
+
+- 71 testes unitários Modbus: OK.
+- `python -m tools.validate_worker_continuous <referência> --confirm-exclusive`: OK. Chegada de trabalho em vazio, recuperação só do módulo no mesmo ciclo, falha deliberada (FileNotFoundError) com o worker vivo, backoff de ~5 s medido, SIGINT em vazio com exit 0, 4 análises temporárias removidas.
+- `python -m tools.validate_worker_two_continuous <referência> --confirm-exclusive`: OK. Dois processos `--continuous` reais; 8 ingestões e 8 módulos sem repetição, tokens/ciclos distintos, ambos os PIDs participaram nas duas categorias (4+4 cada), 8 análises temporárias removidas.
+- Referência e PCAP original preservados em ambos.
+
+### Limites declarados pelos próprios validadores
+
+- Expiração da lease do módulo injetada por SQL; SIGINT apenas em vazio.
+- Não é soak test, benchmark, teste de SIGTERM nem de paragem com trabalho ativo.
+- Não demonstra sobreposição temporal de dois COPY.
+- TShark emitiu diagnósticos (2 e 8 ocorrências); causa não investigada.
+
+## 13. Limpeza automática dos ficheiros de capturas eliminadas (2026-11-30)
+
+### Problema
+
+`DELETE /captures/{id}` confirmava a remoção SQL e uma tarefa em `capture_file_deletions`, e tentava apagar o ficheiro uma única vez. Uma falha deixava a tarefa `pending` para sempre.
+
+### Alterações
+
+- `backend/sql/020_capture_cleanup_retries.sql`: `attempt_count`, `next_attempt_at`, `last_attempt_at`; novo estado final `failed`; índice parcial sobre tarefas pendentes. Aplicada.
+- `backend/capture_cleanup.py` (novo, partilhado pela API e pelo worker):
+  - `managed_capture_path()` com as mesmas regras (pasta de uploads, sem ligações simbólicas, só ficheiros); lança `UnsafeCapturePath` em vez de `HTTPException`.
+  - `attempt_cleanup()`: uma tentativa numa transação (bloqueio, validação, remoção, registo). Idempotente.
+  - `sweep_pending()`: tarefas devidas com `FOR UPDATE SKIP LOCKED`, uma transação por tarefa, no máximo uma tentativa por tarefa em cada passagem; `deletion_ids` opcional apenas para validadores.
+- Classificação: caminho inseguro ou ficheiro referenciado → `failed` de imediato, ficheiro intacto (revisão manual). `OSError` → nova tentativa com atraso `delay × 2^(n−1)`, máximo 1 h; `failed` ao atingir o limite.
+- `backend/main.py`: usa o módulo partilhado; a primeira tentativa conta como tentativa 1; `file_cleanup_status` passa a poder ser `completed`, `pending` ou `failed`. Mensagens 409 inalteradas.
+- `backend/worker_scheduler.py`: terceiro processador opcional `cleanup_files`, sempre depois das duas filas principais, com o mesmo isolamento de falhas. Chamadas com dois processadores continuam válidas.
+- `backend/worker.py`: `process_cleanup_once()` com ligação própria.
+- Configuração (`.env`): `CAPTURE_CLEANUP_MAX_ATTEMPTS=5`, `CAPTURE_CLEANUP_RETRY_DELAY_SECONDS=60`, `CAPTURE_CLEANUP_BATCH_SIZE=10`.
+
+### Testes
+
+- `backend/tests/test_capture_cleanup.py`: 15 testes (atraso, política, caminhos, ordem e isolamento do scheduler).
+- `python -m tools.validate_capture_cleanup --confirm-exclusive` (novo), base real: ficheiro existente; ficheiro ausente; pasta só de leitura → pending com prazo futuro e completed após o atraso; limite → failed com ficheiro preservado; caminho fora da pasta e ligação simbólica → failed sem tocar no alvo; ficheiro referenciado → failed; tarefa bloqueada ignorada (SKIP LOCKED); atraso zero sem repetição na mesma passagem; `delete_capture()` real → 202 pending e worker conclui na tentativa 2. Prazos do cenário de limite injetados por SQL.
+- `tools/validate_worker_cycle.py` atualizado: o `main()` real passa a abrir uma segunda ligação para a limpeza; o validador substitui `sweep_pending` por um executor fictício e verifica que a limpeza é a última fila, com três casos novos.
+
+### Regressão completa — aprovada
+
+86 testes unitários e 23 validadores, executados sequencialmente com API e workers parados, referência `d0962fc8-8ab7-4497-be68-a8dca32df526`:
+os 21 validadores da secção 6, `validate_worker_continuous`, `validate_worker_two_continuous` e `validate_capture_cleanup`.
+
+No fim: base apenas com a captura/análise/módulo de referência, sem tarefas de limpeza, e pasta de capturas apenas com o ficheiro de referência.
+
+### Limites
+
+- Sem interface para listar ou rever tarefas `failed`; a revisão é manual na base.
+- A eliminação continua a não verificar módulos queued/processing (próximo passo 1b).
+- Não testado: queda do PostgreSQL entre a remoção do ficheiro e o commit (coberto por idempotência, mas não exercitado).

@@ -23,6 +23,6 @@ python3 -m backend.worker --continuous
 
 ----Database-------------
 
-cd ~/OT-tool
+cd ~/OT-V2
 sudo docker compose up -d postgres
 sudo docker compose ps

@@ -22,6 +22,7 @@ from .compute_modbus import (
 )
 from .module_runner import run_module
 from .analysis_heartbeat import AnalysisHeartbeat
+from .capture_cleanup import CleanupPolicy, sweep_pending
 from .ingestion_recovery import recover_expired_analyses
 from .worker_module_queue import ModuleQueueConsumer
 from .worker_scheduler import WorkerScheduler
@@ -105,6 +106,17 @@ MODULE_QUEUE_CONSUMER = ModuleQueueConsumer(
     max_cycle_attempts=MODULE_MAX_ATTEMPTS,
     retry_delay_seconds=MODULE_RETRY_DELAY_SECONDS,
 )
+
+CAPTURE_CLEANUP_POLICY = CleanupPolicy.from_env()
+
+CAPTURE_CLEANUP_BATCH_SIZE = int(
+    os.getenv("CAPTURE_CLEANUP_BATCH_SIZE", "10")
+)
+
+if not 1 <= CAPTURE_CLEANUP_BATCH_SIZE <= 1000:
+    raise ValueError(
+        "CAPTURE_CLEANUP_BATCH_SIZE deve estar entre 1 e 1000"
+    )
 
 WORKER_SCHEDULER = WorkerScheduler()
 
@@ -802,14 +814,31 @@ def process_modules_once():
         return process_module_queue(connection)
 
 
+def process_cleanup_once():
+    """
+    Repetir limpezas de ficheiros pendentes cujo prazo já chegou.
+
+    Ligação própria; cada tarefa é confirmada na sua transação.
+    """
+
+    with connect() as connection:
+        return sweep_pending(
+            connection,
+            CAPTURE_CLEANUP_POLICY,
+            batch_size=CAPTURE_CLEANUP_BATCH_SIZE,
+        )
+
+
 def main():
     """
-    Tentar ambas as filas com prioridade alternada.
+    Tentar ingestão e módulos com prioridade alternada e, por último,
+    as limpezas de ficheiros pendentes.
     """
 
     return WORKER_SCHEDULER.run_once(
         ingest_one=process_ingestion_job,
         consume_modules=process_modules_once,
+        cleanup_files=process_cleanup_once,
     )
 
 # ============================================================
