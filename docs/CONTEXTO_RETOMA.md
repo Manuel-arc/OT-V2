@@ -556,9 +556,13 @@ A limpeza automática dos ficheiros de capturas eliminadas foi
 implementada e aprovada em 2026-11-30; ver docs/checkpoint.md,
 secção 13.
 
-Próximo passo proposto (1b): política de eliminação de capturas com
-módulos queued/processing (DELETE /captures só verifica analyses).
-Depois: página Dispositivos (ver "Funcionalidades da V1 em falta").
+A eliminação de capturas com módulos em execução (passo 1b) foi
+implementada e aprovada em 2026-11-30; ver docs/checkpoint.md,
+secção 14.
+
+Próximo passo proposto: página Dispositivos (ver "Funcionalidades da
+V1 em falta"). Pendente menor no frontend: mensagem própria para
+file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):
 - Sobreposição real de dois COPY / ingestões simultâneas.

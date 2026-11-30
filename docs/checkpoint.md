@@ -233,7 +233,7 @@ Pendências conhecidas mantidas:
 - TShark continua a emitir diagnóstico no ensaio global. O output agregado não identifica a causa nem demonstra correção do aviso histórico falco-events.so/libgrpc++.
 - Persistir e analisar os diagnósticos TShark.
 - Limites de recursos, redução de memória do cálculo Modbus e medições de escala.
-- ~~Executor automático de limpezas pendentes~~ (implementado, secção 13). Mantém-se: política de eliminação perante módulos queued/processing.
+- ~~Executor automático de limpezas pendentes~~ (implementado, secção 13). ~~Política de eliminação perante módulos em execução~~ (implementada, secção 14).
 - Reutilização por cobertura/versão, duplicados históricos e migrações consolidadas.
 - Autenticação/autorização, isolamento por projeto/utilizador, permissões mínimas da base, backups, monitorização e quotas.
 - Limitações Modbus já documentadas: uma mensagem suportada por frame, reassemblagem complexa parcial, direção de certas operações dependente da porta 502 e operation_id regenerados.
@@ -334,7 +334,7 @@ A referência anterior `ef2bf6ca-…` pertence à instalação antiga e não exi
 
 ### Regressão completa — aprovada
 
-86 testes unitários e 23 validadores, executados sequencialmente com API e workers parados, referência `d0962fc8-8ab7-4497-be68-a8dca32df526`:
+86 testes unitários e 24 validadores, executados sequencialmente com API e workers parados, referência `d0962fc8-8ab7-4497-be68-a8dca32df526`:
 os 21 validadores da secção 6, `validate_worker_continuous`, `validate_worker_two_continuous` e `validate_capture_cleanup`.
 
 No fim: base apenas com a captura/análise/módulo de referência, sem tarefas de limpeza, e pasta de capturas apenas com o ficheiro de referência.
@@ -342,5 +342,34 @@ No fim: base apenas com a captura/análise/módulo de referência, sem tarefas d
 ### Limites
 
 - Sem interface para listar ou rever tarefas `failed`; a revisão é manual na base.
-- A eliminação continua a não verificar módulos queued/processing (próximo passo 1b).
+- A eliminação perante módulos em execução foi tratada na secção 14.
 - Não testado: queda do PostgreSQL entre a remoção do ficheiro e o commit (coberto por idempotência, mas não exercitado).
+
+## 14. Eliminação de capturas perante módulos em execução (2026-11-30)
+
+### Problema
+
+`DELETE /captures/{id}` recusava apenas análises queued/processing. Com o módulo Modbus em cálculo, a remoção em cascata apagava a análise e o módulo; a publicação do worker falhava (sem corrupção, por ser atómica), com erro registado e backoff de 5 s. Havia ainda uma corrida menor: um candidato selecionado cuja análise já não existia lançava ValueError.
+
+### Alterações
+
+- `backend/main.py`, `delete_capture()`: depois de bloquear a captura, tenta `pg_try_advisory_xact_lock(hashtextextended(analysis_id::text || ':' || module_name, 0))` para todos os módulos das análises da captura — a mesma chave do advisory lock de sessão do runner e da recuperação.
+  - Algum lock ocupado → 409: "Não é possível eliminar uma captura com módulos em execução. Tenta novamente dentro de instantes." Nada é removido.
+  - Todos livres → os locks transacionais ficam detidos até ao commit; um runner que tente começar nessa janela não obtém o seu lock e devolve False.
+  - Módulos queued não bloqueiam: são removidos em cascata.
+  - processing com lock livre (worker morto, lease ainda válida) não bloqueia.
+- `backend/module_runner.py`, `run_module()`: com `from_queue=True` e análise inexistente, devolve False em vez de lançar ValueError. O modo manual mantém o erro.
+
+### Testes
+
+- `python -m tools.validate_capture_delete_modules <referência> --confirm-exclusive` (novo), base real com 5 capturas temporárias (cópias da referência com pacotes e detalhes):
+  1. Lock detido por outra ligação → 409 sem alterações (captura, análise, módulo, 15 resumos/detalhes, ficheiro, nenhuma tarefa de limpeza); 200 depois de libertar.
+  2. Módulo queued → eliminado em cascata.
+  3. processing sem lock (worker morto) → eliminação permitida.
+  4. Lock transacional detido (como o DELETE) → `run_module(from_queue=True)` real devolve False; módulo não reservado.
+  5. Análise eliminada → `run_module(from_queue=True)` devolve False sem exceção; modo manual continua a lançar ValueError.
+- Limites: o cenário 1 usa um lock detido por outra ligação em vez de um cálculo real; o cenário 4 simula o lock transacional do DELETE em vez de intercalar o endpoint real com o worker.
+
+### Regressão completa — aprovada
+
+86 testes unitários e 25 validadores (os 24 da secção 13 e `validate_capture_delete_modules`), executados sequencialmente com API e workers parados. Estado final: referência intacta e capturas temporárias removidas.

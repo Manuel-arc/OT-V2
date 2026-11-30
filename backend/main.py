@@ -1563,6 +1563,41 @@ def delete_capture(capture_id: UUID, response: Response):
                 ),
             )
 
+        # Módulos em execução: o runner detém um advisory lock de sessão
+        # com a chave analysis_id:module_name durante toda a execução
+        # (a mesma chave usada pela recuperação). Os locks transacionais
+        # obtidos aqui ficam detidos até ao commit, impedindo que um
+        # módulo comece entre esta verificação e a remoção.
+        # Módulos queued não bloqueiam: são removidos em cascata.
+        modules = connection.execute(
+            """
+            SELECT
+                m.analysis_id,
+                m.module_name,
+                pg_try_advisory_xact_lock(
+                    hashtextextended(
+                        m.analysis_id::text || ':' || m.module_name,
+                        0
+                    )
+                ) AS free
+            FROM analysis_modules AS m
+            JOIN analyses AS a
+              ON a.analysis_id = m.analysis_id
+            WHERE a.capture_id = %s
+            ORDER BY m.analysis_id, m.module_name
+            """,
+            (capture_id,),
+        ).fetchall()
+
+        if any(not module["free"] for module in modules):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Não é possível eliminar uma captura com módulos "
+                    "em execução. Tenta novamente dentro de instantes."
+                ),
+            )
+
         path = managed_capture_path(capture["storage_path"])
 
         shared_file = connection.execute(

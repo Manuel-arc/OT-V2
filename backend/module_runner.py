@@ -176,6 +176,12 @@ def run_module(
             (analysis_id,),
         ).fetchone()
 
+        if analysis is None and from_queue:
+            # A captura foi eliminada depois de o consumidor selecionar
+            # o candidato. Não é uma falha: não há nada para executar.
+            # Sair do bloco fecha a ligação e liberta o advisory lock.
+            return False
+
         if analysis is None or analysis["status"] != "completed":
             raise ValueError(
                 "A análise não existe ou a ingestão "
