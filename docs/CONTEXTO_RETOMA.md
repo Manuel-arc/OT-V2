@@ -192,6 +192,18 @@ Limitações:
 - Expansão por transporte/porta com contagens.
 - Distribuição percentual de protocolo principal.
 
+### Dispositivos
+
+- Vista "Dispositivos" no menu (?view=devices), com o seletor de
+  capturas; ver docs/checkpoint.md, secção 16.
+- Um dispositivo por MAC unicast visto em cabeçalhos Ethernet;
+  multicast e broadcast excluídos.
+- Fabricante pela lista IEEE local (prefixo mais longo).
+- Linha expansível com os IPs e a origem de cada associação
+  (ARP / Origem IP).
+- Redação neutra: contagens, sem "router" nem "ARP spoofing".
+- Análises anteriores à extração ARP: aviso e "Sem dados ARP".
+
 ### Seleção múltipla
 
 - Uma ou várias capturas.
@@ -315,7 +327,7 @@ GET /modbus/summary
 GET /modbus/operations
 GET /modbus/unmatched
 
-Dispositivos (fase 1, só backend):
+Dispositivos:
 GET /devices?analysis_ids=…&sort=packets|mac|vendor|first_seen|last_seen
 GET /devices/ips?analysis_ids=…&mac=…
 
@@ -570,11 +582,12 @@ A fase 1 (backend) da página Dispositivos foi implementada e
 aprovada em 2026-12-04 no ramo feature/devices-page; ver
 docs/checkpoint.md, secção 15.
 
-Próximo passo proposto: fase 2 da página Dispositivos (frontend,
-vista "Dispositivos" com o seletor de capturas, tabela paginada e
-ordenável, linha expansível com os IPs e a origem de cada
-associação, aviso para análises sem ARP). Pendente menor no
-frontend: mensagem própria para
+A fase 2 (frontend) da página Dispositivos foi implementada e
+aprovada pelo utilizador em 2026-12-04; ver docs/checkpoint.md,
+secção 16.
+
+Próximo passo proposto: filtros na tabela de pacotes (backend
+primeiro). Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):
@@ -876,8 +889,7 @@ Não copiar diretamente; redesenhar:
 #### Ordem sugerida
 
 1. Página Dispositivos: MAC → fabricante + ARP (passivo e
-   offline). Fase 1 (backend) concluída em 2026-12-04; falta a
-   fase 2 (frontend).
+   offline). Concluída em 2026-12-04 (fases 1 e 2).
 2. Filtros na tabela de pacotes (backend primeiro).
 3. Comunicações/topologia (tabela communications existente).
 4. Observações de segurança, com redação neutra.

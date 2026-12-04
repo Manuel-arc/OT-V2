@@ -411,3 +411,28 @@ Estado final: as mesmas 3 capturas, 2 análises e 2 módulos do início (referê
 - Lista de fabricantes de 2024-07-22 (pacote `ieee-data` instalado); equipamentos recentes podem aparecer sem fabricante.
 - Sem frontend (fase 2). Sem deteção de sistema operativo/firmware.
 - Desempenho de `/devices` não medido em capturas grandes: a agregação lê todos os resumos da seleção em cada pedido.
+
+## 16. Página Dispositivos — fase 2, frontend (2026-12-04)
+
+Ramo `feature/devices-page`. Redação e apresentação aprovadas pelo utilizador.
+
+### Alterações
+
+- `frontend/src/DevicesPage.jsx` (novo): vista "Dispositivos", no mesmo estilo da página Modbus (hook `useApi` local, paginação por offset, linhas expansíveis).
+  - Tabela de 50 dispositivos por página: MAC com etiquetas "Só destino" e "Admin. local"; fabricante com prefixo e fonte ("Desconhecido", ou "Não aplicável" para MACs administrados localmente); até 5 IPs com "+N"; pacotes e bytes enviados (↑) e recebidos (↓); evidência ARP (afirmações, sondas 0.0.0.0, "N IP(s) também afirmado(s) por outro(s) MAC(s)", "origem Ethernet ≠ remetente ARP"); primeiro e último registo em UTC; coluna Capturas em seleção múltipla.
+  - Ordenação pelos cabeçalhos MAC, Fabricante, Pacotes, Primeiro registo e Último registo, com a direção fixa de cada ordenação da API; mudar a ordenação volta à primeira página.
+  - Linha expandida: `GET /devices/ips` paginado (20), com origem da associação (ARP / Origem IP, explicada ao passar o rato), pacotes IP enviados, afirmações ARP e divergências Ethernet, "IP reivindicado por N MACs" quando há mais de um.
+  - Avisos: análises sem extração ARP (por nome); lista de fabricantes não importada (com o comando de importação); vista combinada. Quando nenhuma análise da seleção tem ARP, a coluna ARP mostra "Sem dados ARP" em vez de "0 afirmações".
+- `frontend/src/App.jsx`: botão "Dispositivos" no menu e `?view=devices`.
+
+### Verificação
+
+- `oxlint` sem avisos; `vite build` concluído (o aviso de tamanho do bundle já existia).
+- Contrato da API coberto por `tools/validate_devices.py` (secção 15).
+- Teste manual no navegador pelo utilizador com `tests/fixtures/devices_arp_validation.pcap`.
+
+### Limites
+
+- Sem filtros (por fabricante, IP ou etiquetas) nem pesquisa por MAC.
+- O remetente ARP que nunca aparece em cabeçalhos Ethernet não é uma linha da tabela; a divergência aparece no MAC de origem Ethernet.
+- Navegação entre vistas continua a recarregar a página.

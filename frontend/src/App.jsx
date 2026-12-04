@@ -26,6 +26,7 @@ import EndpointTables from "./EndpointTables";
 import ProtocolDistribution from "./ProtocolDistribution";
 import UploadPage from "./UploadPage";
 import ModbusPage from "./ModbusPage";
+import DevicesPage from "./DevicesPage";
 
 
 // ============================================================
@@ -584,7 +585,7 @@ function PacketPage() {
 export default function App() {
   const requestedView = pageParams.get("view");
 
-  const view = ["upload", "modbus"].includes(requestedView)
+  const view = ["upload", "modbus", "devices"].includes(requestedView)
     ? requestedView
     : "packets";
 
@@ -633,6 +634,14 @@ export default function App() {
           >
             Modbus
           </Button>
+
+          <Button
+            component="a"
+            href={pageHref("devices")}
+            variant={view === "devices" ? "outlined" : "text"}
+          >
+            Dispositivos
+          </Button>
         </Stack>
 
         {view !== "upload" && (
@@ -648,6 +657,11 @@ export default function App() {
             Seleciona uma ou várias capturas e clica em Aplicar seleção.
           </Alert>
         </Container>
+      ) : view === "devices" ? (
+        <DevicesPage
+          key={ANALYSIS_IDS.join(",")}
+          analysisIds={ANALYSIS_IDS}
+        />
       ) : view === "modbus" ? (
         <ModbusPage
           key={ANALYSIS_IDS.join(",")}
