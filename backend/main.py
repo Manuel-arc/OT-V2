@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Query
 import psycopg
 from psycopg.rows import dict_row
 
+from .devices import InvalidMac, mac_flags, normalize_mac
 from .capture_cleanup import (
     COMPLETED as CLEANUP_COMPLETED,
     FAILED as CLEANUP_FAILED,
@@ -2154,6 +2155,525 @@ def list_combined_modbus_unmatched(
         "analysis_ids": selected_ids,
         "scope": "unmatched_or_unsupported_frames",
         "items": rows[:limit],
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+
+# ============================================================
+# DISPOSITIVOS
+# ============================================================
+#
+# Um dispositivo é um MAC unicast observado como origem ou destino
+# de frames Ethernet nas análises selecionadas. Endereços de grupo
+# (multicast e broadcast) não são dispositivos.
+#
+# As associações MAC/IP são evidência observada, não identidade:
+# - arp: o MAC afirmou usar o IP numa mensagem ARP;
+# - ip_source: o MAC enviou pacotes IP com esse IP de origem
+#   (um router, por exemplo, encaminha tráfego de vários IPs).
+#
+# A API devolve contagens e não conclusões (sem "router" ou
+# "ARP spoofing").
+
+DeviceSort = Literal[
+    "packets",
+    "mac",
+    "vendor",
+    "first_seen",
+    "last_seen",
+]
+
+DEVICE_ORDER_SQL = {
+    "packets": "packets_sent + packets_received DESC, mac",
+    "mac": "mac",
+    "vendor": "vendor_organization NULLS LAST, mac",
+    "first_seen": "first_seen, mac",
+    "last_seen": "last_seen DESC, mac",
+}
+
+DEVICE_IP_PREVIEW = 5
+
+# Endereço individual: bit menos significativo do primeiro octeto a 0.
+UNICAST_MAC_SQL = (
+    "({column} & '01:00:00:00:00:00'::macaddr)"
+    " = '00:00:00:00:00:00'::macaddr"
+)
+
+
+def device_selection_context(connection, selected_ids):
+    """Cobertura ARP das análises e versão da lista de fabricantes."""
+
+    analyses = connection.execute(
+        """
+        SELECT
+            a.analysis_id,
+            c.original_filename AS capture_name,
+            COALESCE(
+                (a.analysis_config ->> 'arp_observations')::boolean,
+                false
+            ) AS arp_available
+
+        FROM analyses a
+        JOIN captures c ON c.capture_id = a.capture_id
+        WHERE a.analysis_id = ANY(%s::uuid[])
+        ORDER BY c.original_filename, a.analysis_id
+        """,
+        (selected_ids,),
+    ).fetchall()
+
+    without_arp = [
+        {
+            "analysis_id": row["analysis_id"],
+            "capture_name": row["capture_name"],
+        }
+        for row in analyses
+        if not row["arp_available"]
+    ]
+
+    sources = connection.execute(
+        """
+        SELECT source_name, entry_count, imported_at
+        FROM mac_vendor_sources
+        ORDER BY source_name
+        """
+    ).fetchall()
+
+    return {
+        "arp": {
+            "available": not without_arp,
+            "analyses_without_arp": without_arp,
+        },
+        "vendor_sources": sources,
+    }
+
+
+@app.get("/devices")
+def list_devices(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    sort: DeviceSort = "packets",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    with connect() as connection:
+        selected_ids = validate_analysis_selection(
+            connection,
+            analysis_ids,
+        )
+
+        context = device_selection_context(connection, selected_ids)
+
+        # Uma leitura dos pacotes: cada frame contribui com a origem
+        # e com o destino.
+        rows = connection.execute(
+            f"""
+            WITH observed AS (
+                SELECT
+                    side.mac,
+                    p.analysis_id,
+
+                    COUNT(*) FILTER (WHERE side.role = 'source')
+                        AS packets_sent,
+                    COUNT(*) FILTER (WHERE side.role = 'destination')
+                        AS packets_received,
+
+                    COALESCE(
+                        SUM(p.wire_length)
+                            FILTER (WHERE side.role = 'source'),
+                        0
+                    ) AS bytes_sent,
+                    COALESCE(
+                        SUM(p.wire_length)
+                            FILTER (WHERE side.role = 'destination'),
+                        0
+                    ) AS bytes_received,
+
+                    MIN(p.timestamp) AS first_seen,
+                    MAX(p.timestamp) AS last_seen
+
+                FROM packet_summaries p
+
+                CROSS JOIN LATERAL (
+                    VALUES
+                        (p.src_mac, 'source'),
+                        (p.dst_mac, 'destination')
+                ) AS side (mac, role)
+
+                WHERE p.analysis_id = ANY(%s::uuid[])
+                  AND side.mac IS NOT NULL
+                  AND {UNICAST_MAC_SQL.format(column="side.mac")}
+
+                GROUP BY side.mac, p.analysis_id
+            ),
+
+            devices AS (
+                SELECT
+                    mac,
+                    SUM(packets_sent)::bigint AS packets_sent,
+                    SUM(packets_received)::bigint AS packets_received,
+                    SUM(bytes_sent)::bigint AS bytes_sent,
+                    SUM(bytes_received)::bigint AS bytes_received,
+                    MIN(first_seen) AS first_seen,
+                    MAX(last_seen) AS last_seen,
+                    COUNT(*) AS analysis_count
+                FROM observed
+                GROUP BY mac
+            )
+
+            SELECT
+                d.*,
+                vendor.organization AS vendor_organization,
+                vendor.prefix AS vendor_prefix,
+                vendor.source_name AS vendor_source,
+                COUNT(*) OVER () AS total_devices
+
+            FROM devices d
+
+            LEFT JOIN LATERAL (
+                SELECT v.organization, v.prefix, v.source_name
+                FROM mac_vendor_prefixes v
+                WHERE v.prefix IN (
+                    left(upper(replace(d.mac::text, ':', '')), 9),
+                    left(upper(replace(d.mac::text, ':', '')), 7),
+                    left(upper(replace(d.mac::text, ':', '')), 6)
+                )
+                ORDER BY length(v.prefix) DESC, v.source_name
+                LIMIT 1
+            ) AS vendor ON true
+
+            ORDER BY {DEVICE_ORDER_SQL[sort]}
+
+            LIMIT %s
+            OFFSET %s
+            """,
+            (selected_ids, limit + 1, offset),
+        ).fetchall()
+
+        page = rows[:limit]
+        page_macs = [str(row["mac"]) for row in page]
+
+        ip_rows = connection.execute(
+            """
+            WITH pairs AS (
+                SELECT src_mac AS mac, src_ip AS ip
+                FROM packet_summaries
+                WHERE analysis_id = ANY(%s::uuid[])
+                  AND src_mac = ANY(%s::macaddr[])
+                  AND src_ip IS NOT NULL
+
+                UNION
+
+                SELECT sender_mac, sender_ip
+                FROM arp_observations
+                WHERE analysis_id = ANY(%s::uuid[])
+                  AND sender_mac = ANY(%s::macaddr[])
+                  AND observation_type = 'sender_claim'
+            )
+            SELECT
+                mac,
+                COUNT(*) AS ip_count,
+                (array_agg(host(ip) ORDER BY ip))[1:%s] AS ips
+            FROM pairs
+            GROUP BY mac
+            """,
+            (
+                selected_ids, page_macs,
+                selected_ids, page_macs,
+                DEVICE_IP_PREVIEW,
+            ),
+        ).fetchall()
+
+        # Cada observação conta para o MAC do remetente ARP.
+        # Quando a origem Ethernet difere do remetente, o frame conta
+        # também para o MAC de origem Ethernet, que é o dispositivo
+        # listado (o remetente ARP pode nem aparecer em cabeçalhos
+        # Ethernet).
+        arp_rows = connection.execute(
+            """
+            WITH attributed AS (
+                SELECT o.sender_mac AS mac, 'sender' AS role, o.*
+                FROM arp_observations o
+                WHERE o.analysis_id = ANY(%s::uuid[])
+                  AND o.sender_mac = ANY(%s::macaddr[])
+
+                UNION ALL
+
+                SELECT o.ethernet_src_mac AS mac, 'ethernet' AS role, o.*
+                FROM arp_observations o
+                WHERE o.analysis_id = ANY(%s::uuid[])
+                  AND o.ethernet_src_mac = ANY(%s::macaddr[])
+                  AND o.ethernet_source_matches IS FALSE
+            )
+            SELECT
+                a.mac,
+
+                COUNT(*) FILTER (
+                    WHERE a.role = 'sender'
+                      AND a.observation_type = 'sender_claim'
+                ) AS arp_claim_count,
+
+                COUNT(*) FILTER (
+                    WHERE a.role = 'sender'
+                      AND a.observation_type = 'probe'
+                ) AS arp_probe_count,
+
+                COUNT(*) FILTER (
+                    WHERE a.ethernet_source_matches IS FALSE
+                ) AS arp_ethernet_mismatch_count,
+
+                -- IPs afirmados por este MAC que também foram
+                -- afirmados por outro MAC na mesma seleção.
+                COUNT(DISTINCT a.sender_ip) FILTER (
+                    WHERE a.role = 'sender'
+                      AND a.observation_type = 'sender_claim'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM arp_observations other
+                          WHERE other.analysis_id = ANY(%s::uuid[])
+                            AND other.observation_type = 'sender_claim'
+                            AND other.sender_ip = a.sender_ip
+                            AND other.sender_mac <> a.sender_mac
+                      )
+                ) AS arp_shared_ip_count
+
+            FROM attributed a
+            GROUP BY a.mac
+            """,
+            (
+                selected_ids, page_macs,
+                selected_ids, page_macs,
+                selected_ids,
+            ),
+        ).fetchall()
+
+    ips_by_mac = {str(row["mac"]): row for row in ip_rows}
+    arp_by_mac = {str(row["mac"]): row for row in arp_rows}
+
+    items = []
+
+    for row in page:
+        mac = str(row["mac"])
+        ips = ips_by_mac.get(mac)
+        arp = arp_by_mac.get(mac)
+
+        items.append({
+            "mac": mac,
+            "locally_administered": (
+                mac_flags(mac)["locally_administered"]
+            ),
+            "destination_only": row["packets_sent"] == 0,
+
+            "vendor": (
+                {
+                    "organization": row["vendor_organization"],
+                    "prefix": row["vendor_prefix"],
+                    "source_name": row["vendor_source"],
+                }
+                if row["vendor_prefix"] is not None
+                else None
+            ),
+
+            "first_seen": row["first_seen"],
+            "last_seen": row["last_seen"],
+            "packets_sent": row["packets_sent"],
+            "packets_received": row["packets_received"],
+            "bytes_sent": row["bytes_sent"],
+            "bytes_received": row["bytes_received"],
+            "analysis_count": row["analysis_count"],
+
+            "ip_count": ips["ip_count"] if ips else 0,
+            "ips": ips["ips"] if ips else [],
+
+            "arp_claim_count": arp["arp_claim_count"] if arp else 0,
+            "arp_probe_count": arp["arp_probe_count"] if arp else 0,
+            "arp_ethernet_mismatch_count": (
+                arp["arp_ethernet_mismatch_count"] if arp else 0
+            ),
+            "arp_shared_ip_count": (
+                arp["arp_shared_ip_count"] if arp else 0
+            ),
+        })
+
+    has_more = len(rows) > limit
+
+    return {
+        "analysis_ids": selected_ids,
+        "scope": "selected_analyses",
+        "sort": sort,
+        "total": page[0]["total_devices"] if page else 0,
+        **context,
+        "items": items,
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+
+@app.get("/devices/ips")
+def list_device_ips(
+    mac: str,
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    try:
+        mac = normalize_mac(mac)
+    except InvalidMac:
+        raise HTTPException(
+            status_code=422,
+            detail="MAC inválido",
+        )
+
+    with connect() as connection:
+        selected_ids = validate_analysis_selection(
+            connection,
+            analysis_ids,
+        )
+
+        context = device_selection_context(connection, selected_ids)
+
+        observed = connection.execute(
+            """
+            SELECT
+                EXISTS (
+                    SELECT 1
+                    FROM packet_summaries
+                    WHERE analysis_id = ANY(%s::uuid[])
+                      AND src_mac = %s::macaddr
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM packet_summaries
+                    WHERE analysis_id = ANY(%s::uuid[])
+                      AND dst_mac = %s::macaddr
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM arp_observations
+                    WHERE analysis_id = ANY(%s::uuid[])
+                      AND sender_mac = %s::macaddr
+                ) AS found
+            """,
+            (selected_ids, mac, selected_ids, mac, selected_ids, mac),
+        ).fetchone()["found"]
+
+        if not observed:
+            raise HTTPException(
+                status_code=404,
+                detail="MAC não observado nas análises selecionadas",
+            )
+
+        rows = connection.execute(
+            """
+            WITH ip_packets AS (
+                SELECT
+                    src_ip AS ip,
+                    COUNT(*) AS packet_count,
+                    MIN(timestamp) AS first_seen,
+                    MAX(timestamp) AS last_seen
+                FROM packet_summaries
+                WHERE analysis_id = ANY(%s::uuid[])
+                  AND src_mac = %s::macaddr
+                  AND src_ip IS NOT NULL
+                GROUP BY src_ip
+            ),
+
+            arp_claims AS (
+                SELECT
+                    sender_ip AS ip,
+                    COUNT(*) AS arp_claim_count,
+                    COUNT(*) FILTER (
+                        WHERE ethernet_source_matches IS FALSE
+                    ) AS arp_ethernet_mismatch_count,
+                    MIN(timestamp) AS first_seen,
+                    MAX(timestamp) AS last_seen
+                FROM arp_observations
+                WHERE analysis_id = ANY(%s::uuid[])
+                  AND sender_mac = %s::macaddr
+                  AND observation_type = 'sender_claim'
+                GROUP BY sender_ip
+            ),
+
+            pairs AS (
+                SELECT
+                    COALESCE(p.ip, a.ip) AS ip,
+                    COALESCE(p.packet_count, 0) AS packet_count,
+                    COALESCE(a.arp_claim_count, 0) AS arp_claim_count,
+                    COALESCE(a.arp_ethernet_mismatch_count, 0)
+                        AS arp_ethernet_mismatch_count,
+                    LEAST(p.first_seen, a.first_seen) AS first_seen,
+                    GREATEST(p.last_seen, a.last_seen) AS last_seen
+                FROM ip_packets p
+                FULL JOIN arp_claims a ON a.ip = p.ip
+            )
+
+            SELECT
+                pairs.*,
+                host(pairs.ip) AS ip_text,
+
+                -- MACs distintos que afirmaram este IP em ARP
+                -- na seleção, incluindo este.
+                (
+                    SELECT COUNT(DISTINCT o.sender_mac)
+                    FROM arp_observations o
+                    WHERE o.analysis_id = ANY(%s::uuid[])
+                      AND o.observation_type = 'sender_claim'
+                      AND o.sender_ip = pairs.ip
+                ) AS macs_claiming_ip,
+
+                COUNT(*) OVER () AS total_ips
+
+            FROM pairs
+            ORDER BY pairs.ip
+            LIMIT %s
+            OFFSET %s
+            """,
+            (
+                selected_ids, mac,
+                selected_ids, mac,
+                selected_ids,
+                limit + 1, offset,
+            ),
+        ).fetchall()
+
+    page = rows[:limit]
+    has_more = len(rows) > limit
+
+    items = [
+        {
+            "ip": row["ip_text"],
+            "sources": [
+                source
+                for source, present in (
+                    ("arp", row["arp_claim_count"] > 0),
+                    ("ip_source", row["packet_count"] > 0),
+                )
+                if present
+            ],
+            "packet_count": row["packet_count"],
+            "arp_claim_count": row["arp_claim_count"],
+            "arp_ethernet_mismatch_count": (
+                row["arp_ethernet_mismatch_count"]
+            ),
+            "macs_claiming_ip": row["macs_claiming_ip"],
+            "first_seen": row["first_seen"],
+            "last_seen": row["last_seen"],
+        }
+        for row in page
+    ]
+
+    return {
+        "analysis_ids": selected_ids,
+        "mac": mac,
+        "scope": "selected_analyses",
+        "total": page[0]["total_ips"] if page else 0,
+        **context,
+        "items": items,
         "has_more": has_more,
         "next_offset": offset + limit if has_more else None,
     }

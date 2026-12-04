@@ -5,6 +5,7 @@ import time
 from uuid import UUID, uuid4
 
 from backend import worker
+from backend.devices import ARP_FIELDS
 from tools.validate_worker_modbus_real import (
     SUMMARY_FIELDS,
     check,
@@ -44,6 +45,18 @@ def assert_pending_scope(connection, allowed_ids):
           + ", ".join(sorted(str(value) for value in unexpected)))
 
 
+def comparable_fields(extracted_fields):
+    # A referência pode ter sido extraída antes dos campos ARP
+    # (ot-v2-summary-modbus-6). Numa captura sem ARP, a nova extração
+    # só acrescenta esses campos vazios: ignorá-los apenas quando
+    # vazios. Um valor ARP real continua a ser comparado.
+    return {
+        field: value
+        for field, value in extracted_fields.items()
+        if not (field in ARP_FIELDS and value == [])
+    }
+
+
 def comparable_packets(snapshot):
     return {
         "summaries": [
@@ -51,9 +64,13 @@ def comparable_packets(snapshot):
             for row in snapshot["summaries"]
         ],
         "details": [
-            {field: row[field] for field in (
-                "packet_number", "detail_type", "extracted_fields"
-            )}
+            {
+                "packet_number": row["packet_number"],
+                "detail_type": row["detail_type"],
+                "extracted_fields": comparable_fields(
+                    row["extracted_fields"]
+                ),
+            }
             for row in snapshot["details"]
         ],
     }

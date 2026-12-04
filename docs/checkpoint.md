@@ -373,3 +373,41 @@ No fim: base apenas com a captura/análise/módulo de referência, sem tarefas d
 ### Regressão completa — aprovada
 
 86 testes unitários e 25 validadores (os 24 da secção 13 e `validate_capture_delete_modules`), executados sequencialmente com API e workers parados. Estado final: referência intacta e capturas temporárias removidas.
+
+## 15. Página Dispositivos — fase 1, backend (2026-12-04)
+
+Ramo `feature/devices-page`. Design aprovado com duas decisões: lista de fabricantes local a partir de `/usr/share/ieee-data` (offline; `--dir` para outra pasta) e MACs vistos apenas como destino incluídos, marcados `destination_only`.
+
+### Alterações
+
+- `backend/devices.py` (novo, funções puras): normalização e classificação de MACs (grupo, administração local), leitura validada dos CSV do IEEE (MA-L, MA-M, MA-S, IAB), procura pelo prefixo mais longo (referência dos testes) e conversão dos campos ARP em observações.
+- `tools/import_mac_vendors.py` (novo): importa as quatro fontes (`ieee-ma-l`, `ieee-ma-m`, `ieee-ma-s`, `ieee-iab`) com SHA256 do ficheiro. Valida todos os ficheiros antes de escrever; uma única transação; ficheiro igual → inalterada; ficheiro diferente → substitui só essa fonte. Atribuições repetidas no `oui.csv` (`0001C8`, `080030`): mantida a primeira ocorrência, com aviso.
+- `backend/worker.py`: campos `arp.opcode`, `arp.src.hw_mac`, `arp.src.proto_ipv4`, `arp.dst.proto_ipv4`; terceira leitura que preenche `arp_observations` na mesma transação dos resumos e detalhes; `EXTRACTOR_VERSION = "ot-v2-summary-modbus-arp-7"`; `analysis_config` passa a ter `arp_observations: true` e `arp_observation_count`.
+  - `sender_claim`: o remetente afirma usar o IP. `probe`: remetente 0.0.0.0, sem associação. Opcode diferente de 1/2, hardware não Ethernet ou protocolo não IPv4: ignorados.
+  - `ethernet_source_matches`: compara apenas a origem Ethernet com o remetente ARP do mesmo frame; nulo sem cabeçalho Ethernet.
+- `backend/sql/021_device_mac_indexes.sql`: índices `(analysis_id, src_mac)` e `(analysis_id, dst_mac)` em `packet_summaries` e índice por `prefix` em `mac_vendor_prefixes` (a chave primária `(source_name, prefix)` não serve a procura). Aplicada.
+- `backend/main.py`:
+  - `GET /devices?analysis_ids=…&sort=packets|mac|vendor|first_seen|last_seen&limit&offset`: um dispositivo por MAC unicast visto em cabeçalhos Ethernet (multicast e broadcast excluídos). Campos: fabricante e prefixo, `locally_administered`, `destination_only`, primeiro/último, pacotes e bytes enviados/recebidos, `analysis_count`, `ip_count` e até 5 IPs, contagens ARP (`arp_claim_count`, `arp_probe_count`, `arp_ethernet_mismatch_count`, `arp_shared_ip_count`). Inclui `total`, `arp.available` / `arp.analyses_without_arp` e `vendor_sources`.
+  - `GET /devices/ips?analysis_ids=…&mac=…`: IPs do MAC com `sources` (`arp`, `ip_source`), pacotes, afirmações ARP, divergências Ethernet e `macs_claiming_ip`. MAC inválido → 422; não observado → 404.
+  - Redação neutra: contagens, sem "router" nem "ARP spoofing".
+  - Um frame com origem Ethernet diferente do remetente ARP conta a divergência para os dois MACs: o remetente ARP pode não aparecer em cabeçalhos Ethernet e, por isso, não ser um dispositivo da lista (continua consultável em `/devices/ips`).
+
+### Testes
+
+- `backend/tests/test_devices.py`: 25 testes (formatos de MAC, bits de grupo/administração local, prefixo mais longo, CSV válidos/inválidos/repetidos/BOM/UTF-8, observações ARP e frames ignorados). Total: 111 testes unitários.
+- `tools/create_arp_fixture.py` (novo): captura sintética de 14 frames (pedido/resposta, ARP gratuito, sonda 0.0.0.0, mesmo IP afirmado por dois MACs, divergência Ethernet/ARP, opcode 3, broadcast, multicast, MAC só destino, prefixos reais MA-L e MA-S, "gateway" com vários IPs de origem).
+- `python -m tools.validate_devices <referência> --confirm-exclusive` (novo), base e TShark reais: ingestão e 7 observações ARP exatas; todos os campos de `/devices` para os 7 dispositivos; fabricante MA-S de 9 dígitos a vencer o bloco MA-L pai; 5 ordenações coerentes com paginação `limit=2`; `/devices/ips` para cada MAC; 422/404; seleção com a referência sem ARP → `arp.available` falso; lease expirada → resumos, detalhes e ARP revertidos. Verificado também que falha com um valor esperado errado e limpa na mesma.
+- `tools/validate_worker_global.py`: `comparable_packets()` ignora campos ARP **vazios** ao comparar detalhes. A referência foi extraída com `ot-v2-summary-modbus-6`; verificado que a nova extração dos 15 pacotes difere apenas pelos quatro campos ARP vazios. Afeta também `validate_worker_continuous` e `validate_worker_two_continuous`, que importam a função.
+
+### Regressão completa — aprovada
+
+111 testes unitários e 26 validadores (os 25 da secção 14 e `validate_devices`), executados sequencialmente com API e workers parados, referência `d0962fc8-8ab7-4497-be68-a8dca32df526`. Uma primeira execução falhou em `validate_worker_global`, `validate_worker_continuous` e `validate_worker_two_continuous` (comparação com a referência anterior ao ARP); corrigida a comparação como descrito acima, a execução completa seguinte passou sem falhas.
+
+Estado final: as mesmas 3 capturas, 2 análises e 2 módulos do início (referência, `modbus_fc23_test.pcap` sem análise e `MODBUS-TestDataPart2.pcap`), sem observações ARP nem tarefas de limpeza pendentes; capturas temporárias removidas.
+
+### Limites
+
+- Análises anteriores não têm ARP (`arp.available` falso); os dispositivos continuam a aparecer a partir dos resumos. "Analisar novamente" continua adiado.
+- Lista de fabricantes de 2024-07-22 (pacote `ieee-data` instalado); equipamentos recentes podem aparecer sem fabricante.
+- Sem frontend (fase 2). Sem deteção de sistema operativo/firmware.
+- Desempenho de `/devices` não medido em capturas grandes: a agregação lê todos os resumos da seleção em cada pedido.

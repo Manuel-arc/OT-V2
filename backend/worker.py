@@ -23,6 +23,7 @@ from .compute_modbus import (
 from .module_runner import run_module
 from .analysis_heartbeat import AnalysisHeartbeat
 from .capture_cleanup import CleanupPolicy, sweep_pending
+from .devices import ARP_FIELDS, arp_observation_row
 from .ingestion_recovery import recover_expired_analyses
 from .worker_module_queue import ModuleQueueConsumer
 from .worker_scheduler import WorkerScheduler
@@ -123,7 +124,7 @@ WORKER_SCHEDULER = WorkerScheduler()
 class AnalysisLeaseLost(RuntimeError):
     pass
 
-EXTRACTOR_VERSION = "ot-v2-summary-modbus-6"
+EXTRACTOR_VERSION = "ot-v2-summary-modbus-arp-7"
 
 
 FIELDS = [
@@ -179,6 +180,9 @@ FIELDS = [
     "modbus.read_word_cnt",
     "modbus.write_reference_num",
     "modbus.write_word_cnt",
+
+    # ARP — origem das observações da página Dispositivos
+    *ARP_FIELDS,
 ]
 
 
@@ -528,6 +532,33 @@ def ingest(connection, job, extracted_path, tshark_version):
                         Jsonb(fields),
                     ))
 
+            # Terceira leitura: observações ARP.
+            # Ficam na mesma transação: ou tudo, ou nada.
+            arp_count = 0
+
+            with cursor.copy(
+                """
+                COPY arp_observations (
+                    analysis_id,
+                    packet_number,
+                    timestamp,
+                    opcode,
+                    sender_ip,
+                    sender_mac,
+                    ethernet_src_mac,
+                    ethernet_source_matches,
+                    observation_type
+                )
+                FROM STDIN
+                """
+            ) as copy:
+                for fields in records(extracted_path):
+                    row = arp_observation_row(analysis_id, fields)
+
+                    if row is not None:
+                        copy.write_row(row)
+                        arp_count += 1
+
             configuration = {
                 "extractor_version": EXTRACTOR_VERSION,
                 "two_pass": True,
@@ -541,6 +572,8 @@ def ingest(connection, job, extracted_path, tshark_version):
                 "modbus_single_write_fields": True,
                 "modbus_mask_write_fields": True,
                 "modbus_read_write_fields": True,
+                "arp_observations": True,
+                "arp_observation_count": arp_count,
             }
 
             cursor.execute(

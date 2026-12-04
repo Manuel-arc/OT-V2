@@ -218,7 +218,9 @@ Versões atuais:
 
 ```text
 EXTRACTOR_VERSION:
-ot-v2-summary-modbus-6
+ot-v2-summary-modbus-arp-7
+(desde a fase 1 da página Dispositivos; análises anteriores
+foram extraídas com ot-v2-summary-modbus-6 e não têm ARP)
 
 MODULE_VERSION e versão exigida pela API:
 read-write-functions-1-6-15-16-22-23-v1
@@ -312,6 +314,10 @@ Modbus:
 GET /modbus/summary
 GET /modbus/operations
 GET /modbus/unmatched
+
+Dispositivos (fase 1, só backend):
+GET /devices?analysis_ids=…&sort=packets|mac|vendor|first_seen|last_seen
+GET /devices/ips?analysis_ids=…&mac=…
 
 Seleção múltipla:
 analysis_ids=UUID_1&analysis_ids=UUID_2
@@ -560,8 +566,15 @@ A eliminação de capturas com módulos em execução (passo 1b) foi
 implementada e aprovada em 2026-11-30; ver docs/checkpoint.md,
 secção 14.
 
-Próximo passo proposto: página Dispositivos (ver "Funcionalidades da
-V1 em falta"). Pendente menor no frontend: mensagem própria para
+A fase 1 (backend) da página Dispositivos foi implementada e
+aprovada em 2026-12-04 no ramo feature/devices-page; ver
+docs/checkpoint.md, secção 15.
+
+Próximo passo proposto: fase 2 da página Dispositivos (frontend,
+vista "Dispositivos" com o seletor de capturas, tabela paginada e
+ordenável, linha expansível com os IPs e a origem de cada
+associação, aviso para análises sem ARP). Pendente menor no
+frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):
@@ -656,9 +669,15 @@ Não alterar versões diretamente na base para contornar isso.
 018_execution_recovery.sql
 019_module_execution_cycles.sql
 020_capture_cleanup_retries.sql
+021_device_mac_indexes.sql
 ```
 
-018, 019 e 020 já foram aplicadas na instalação atual.
+018 a 021 já foram aplicadas na instalação atual.
+
+Lista de fabricantes: importada a partir de /usr/share/ieee-data
+(pacote ieee-data 20240722) com
+python -m tools.import_mac_vendors. Noutro computador: instalar
+ieee-data ou descarregar os CSV do IEEE e usar --dir.
 
 Não voltar a executá-las sem consultar o esquema.
 
@@ -856,8 +875,9 @@ Não copiar diretamente; redesenhar:
 
 #### Ordem sugerida
 
-1. Página Dispositivos: MAC → fabricante + ARP (tabelas já
-   existem; passivo e offline).
+1. Página Dispositivos: MAC → fabricante + ARP (passivo e
+   offline). Fase 1 (backend) concluída em 2026-12-04; falta a
+   fase 2 (frontend).
 2. Filtros na tabela de pacotes (backend primeiro).
 3. Comunicações/topologia (tabela communications existente).
 4. Observações de segurança, com redação neutra.
