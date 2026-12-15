@@ -21,6 +21,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .devices import InvalidMac, mac_flags, normalize_mac
+from .packet_filters import InvalidPacketFilter, build_packet_filters
 from .capture_cleanup import (
     COMPLETED as CLEANUP_COMPLETED,
     FAILED as CLEANUP_FAILED,
@@ -875,11 +876,12 @@ def selection_signature(analysis_ids):
     ).hexdigest()
 
 
-def encode_combined_cursor(packet, selection, sort):
+def encode_combined_cursor(packet, selection, sort, filters=None):
     payload = {
         "version": 1,
         "selection": selection,
         "sort": sort,
+        "filters": filters,
         "timestamp": packet["timestamp"],
         "analysis_id": str(packet["analysis_id"]),
         "packet_number": packet["packet_number"],
@@ -894,7 +896,13 @@ def encode_combined_cursor(packet, selection, sort):
     ).decode("ascii")
 
 
-def decode_combined_cursor(token, selection, sort, analysis_ids):
+def decode_combined_cursor(
+    token,
+    selection,
+    sort,
+    analysis_ids,
+    filters=None,
+):
     try:
         payload = json.loads(
             base64.b64decode(
@@ -911,8 +919,9 @@ def decode_combined_cursor(token, selection, sort, analysis_ids):
             payload.get("version") != 1
             or payload.get("selection") != selection
             or payload.get("sort") != sort
+            or payload.get("filters") != filters
         ):
-            raise ValueError("Seleção ou ordenação diferente")
+            raise ValueError("Seleção, ordenação ou filtros diferentes")
 
         timestamp = Decimal(payload["timestamp"])
         analysis_id = UUID(payload["analysis_id"])
@@ -949,10 +958,64 @@ def decode_combined_cursor(token, selection, sort, analysis_ids):
         raise HTTPException(
             status_code=422,
             detail=(
-                "Cursor inválido ou incompatível com a seleção. "
-                "Reinicia na primeira página."
+                "Cursor inválido ou incompatível com a seleção "
+                "ou com os filtros. Reinicia na primeira página."
             ),
         )
+
+
+# ============================================================
+# FILTROS E SELEÇÃO DA TABELA DE PACOTES
+# ============================================================
+
+def parse_packet_filters(protocol, min_size, max_size, source, destination):
+    try:
+        return build_packet_filters(
+            protocols=protocol,
+            min_size=min_size,
+            max_size=max_size,
+            source=source,
+            destination=destination,
+        )
+    except InvalidPacketFilter as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+
+def load_packet_selection(connection, selected_ids):
+    """Validar a seleção e devolver o total de pacotes sem filtros."""
+
+    analyses = connection.execute(
+        """
+        SELECT analysis_id, capture_id, status, packet_count
+        FROM analyses
+        WHERE analysis_id = ANY(%s::uuid[])
+        """,
+        (selected_ids,),
+    ).fetchall()
+
+    if len(analyses) != len(selected_ids):
+        raise HTTPException(
+            status_code=404,
+            detail="Uma ou mais análises não existem",
+        )
+
+    if any(row["status"] != "completed" for row in analyses):
+        raise HTTPException(
+            status_code=409,
+            detail="Todas as análises devem estar concluídas",
+        )
+
+    # Evitar juntar duas execuções de análise do mesmo ficheiro.
+    capture_ids = [row["capture_id"] for row in analyses]
+
+    if len(set(capture_ids)) != len(capture_ids):
+        raise HTTPException(
+            status_code=422,
+            detail="Seleciona apenas uma análise por captura.",
+        )
+
+    return sum(row["packet_count"] for row in analyses)
+
 
 
 @app.get("/packets")
@@ -968,10 +1031,20 @@ def list_combined_packets(
         min_length=1,
         max_length=4096,
     ),
+    protocol: list[str] = Query(default=[], max_length=20),
+    min_size: int | None = Query(default=None, ge=0),
+    max_size: int | None = Query(default=None, ge=0),
+    source: str | None = Query(default=None, max_length=64),
+    destination: str | None = Query(default=None, max_length=64),
 ):
     # Não contar duas vezes uma análise repetida no pedido.
     selected_ids = sorted(set(analysis_ids), key=str)
     signature = selection_signature(selected_ids)
+
+    filters = parse_packet_filters(
+        protocol, min_size, max_size, source, destination,
+    )
+    filter_signature = filters.signature()
 
     cursor_data = (
         decode_combined_cursor(
@@ -979,6 +1052,7 @@ def list_combined_packets(
             signature,
             sort,
             selected_ids,
+            filter_signature,
         )
         if cursor is not None
         else None
@@ -994,8 +1068,17 @@ def list_combined_packets(
         "(p.timestamp, p.analysis_id, p.packet_number)"
     )
 
-    conditions = ["p.analysis_id = ANY(%s::uuid[])"]
-    parameters = [selected_ids]
+    filter_conditions, filter_parameters = filters.conditions("p")
+
+    conditions = [
+        "p.analysis_id = ANY(%s::uuid[])",
+        *filter_conditions,
+    ]
+    parameters = [selected_ids, *filter_parameters]
+
+    # O total filtrado ignora o cursor (posição na paginação).
+    count_conditions = list(conditions)
+    count_parameters = list(parameters)
 
     if cursor_data is not None:
         time_values = (
@@ -1048,40 +1131,19 @@ def list_combined_packets(
         """
 
     with connect() as connection:
-        analyses = connection.execute(
-            """
-            SELECT analysis_id, capture_id, status, packet_count
-            FROM analyses
-            WHERE analysis_id = ANY(%s::uuid[])
-            """,
-            (selected_ids,),
-        ).fetchall()
+        total_packets = load_packet_selection(connection, selected_ids)
 
-        if len(analyses) != len(selected_ids):
-            raise HTTPException(
-                status_code=404,
-                detail="Uma ou mais análises não existem",
-            )
-
-        if any(row["status"] != "completed" for row in analyses):
-            raise HTTPException(
-                status_code=409,
-                detail="Todas as análises devem estar concluídas",
-            )
-
-        # Evitar juntar duas execuções de análise do mesmo ficheiro.
-        capture_ids = [row["capture_id"] for row in analyses]
-
-        if len(set(capture_ids)) != len(capture_ids):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "Seleciona apenas uma análise por captura."
-                ),
-            )
-
-        total_packets = sum(
-            row["packet_count"] for row in analyses
+        matched_packets = (
+            connection.execute(
+                f"""
+                SELECT COUNT(*)::bigint AS matched
+                FROM packet_summaries p
+                WHERE {" AND ".join(count_conditions)}
+                """,
+                count_parameters,
+            ).fetchone()["matched"]
+            if filters.active
+            else total_packets
         )
 
         query = f"""
@@ -1125,6 +1187,9 @@ def list_combined_packets(
         "analysis_ids": selected_ids,
         "capture_count": len(selected_ids),
         "total_packets": total_packets,
+        "matched_packets": matched_packets,
+        "filters_active": filters.active,
+        "filters": filters.as_dict(),
         "sort": sort,
         "deduplication": "none",
         "items": items,
@@ -1134,11 +1199,131 @@ def list_combined_packets(
                 items[-1],
                 signature,
                 sort,
+                filter_signature,
             )
             if has_more and items
             else None
         ),
     }
+
+
+@app.get("/packets/statistics")
+def get_packet_statistics(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    protocol: list[str] = Query(default=[], max_length=20),
+    min_size: int | None = Query(default=None, ge=0),
+    max_size: int | None = Query(default=None, ge=0),
+    source: str | None = Query(default=None, max_length=64),
+    destination: str | None = Query(default=None, max_length=64),
+):
+    """Estatísticas dos pacotes que correspondem aos filtros."""
+
+    selected_ids = sorted(set(analysis_ids), key=str)
+    filters = parse_packet_filters(
+        protocol, min_size, max_size, source, destination,
+    )
+
+    filter_conditions, filter_parameters = filters.conditions("p")
+    where = " AND ".join([
+        "p.analysis_id = ANY(%s::uuid[])",
+        *filter_conditions,
+    ])
+    parameters = [selected_ids, *filter_parameters]
+
+    with connect() as connection:
+        total_packets = load_packet_selection(connection, selected_ids)
+
+        summary = connection.execute(
+            f"""
+            SELECT
+                COUNT(*)::bigint AS packet_count,
+                MIN(p.timestamp)::text AS first_seen,
+                MAX(p.timestamp)::text AS last_seen,
+                (MAX(p.timestamp) - MIN(p.timestamp))::text
+                    AS duration_seconds,
+                MIN(p.wire_length) AS min_size,
+                MAX(p.wire_length) AS max_size,
+                ROUND(AVG(p.wire_length), 2)::text AS mean_size,
+                PERCENTILE_DISC(0.5) WITHIN GROUP (
+                    ORDER BY p.wire_length
+                ) AS median_size,
+                COALESCE(SUM(p.wire_length), 0)::bigint AS total_bytes
+            FROM packet_summaries p
+            WHERE {where}
+            """,
+            parameters,
+        ).fetchone()
+
+        protocols = connection.execute(
+            f"""
+            SELECT
+                COALESCE(p.primary_protocol, 'unknown') AS protocol,
+                COUNT(*)::bigint AS packet_count,
+                SUM(p.wire_length)::bigint AS byte_count
+            FROM packet_summaries p
+            WHERE {where}
+            GROUP BY 1
+            ORDER BY
+                packet_count DESC,
+                COALESCE(p.primary_protocol, 'unknown') COLLATE "C"
+            """,
+            parameters,
+        ).fetchall()
+
+    matched = summary["packet_count"]
+    total_bytes = summary["total_bytes"]
+
+    def percentage(part, whole):
+        if not whole:
+            return "0.00"
+        return str(
+            (Decimal(part) * 100 / Decimal(whole)).quantize(Decimal("0.01"))
+        )
+
+    return {
+        "analysis_ids": selected_ids,
+        "capture_count": len(selected_ids),
+        "total_packets": total_packets,
+        "matched_packets": matched,
+        "filters_active": filters.active,
+        "filters": filters.as_dict(),
+        "time": (
+            {
+                "first_seen": summary["first_seen"],
+                "last_seen": summary["last_seen"],
+                "duration_seconds": summary["duration_seconds"],
+            }
+            if matched
+            else None
+        ),
+        "sizes": (
+            {
+                "min": summary["min_size"],
+                "max": summary["max_size"],
+                "mean": summary["mean_size"],
+                "median": summary["median_size"],
+                "total_bytes": total_bytes,
+            }
+            if matched
+            else None
+        ),
+        "protocols": [
+            {
+                **row,
+                "packet_percentage": percentage(
+                    row["packet_count"], matched,
+                ),
+                "byte_percentage": percentage(
+                    row["byte_count"], total_bytes,
+                ),
+            }
+            for row in protocols
+        ],
+    }
+
 
 def validate_analysis_selection(connection, analysis_ids):
     """
