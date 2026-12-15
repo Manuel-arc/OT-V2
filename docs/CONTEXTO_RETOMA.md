@@ -183,7 +183,14 @@ Limitações:
 - Paginação de 50.
 - Total de pacotes.
 - Ordenação temporal e por protocolo.
-- Cursores associados à seleção/ordenação.
+- Cursores associados à seleção/ordenação/filtros.
+- Filtros (combinados com AND): protocolo (seleção múltipla, OR
+  entre valores), tamanho mínimo/máximo, origem e destino (IP,
+  rede CIDR ou MAC, detetado automaticamente). Filtros no endereço
+  da página; total filtrado "N de M pacotes".
+- Estatísticas da seleção (filtrada ou não): intervalo temporal,
+  tamanhos (mínimo, mediana, média, máximo, total) e distribuição
+  do protocolo principal.
 
 ### Agregações
 
@@ -315,7 +322,9 @@ POST /captures/{capture_id}/analyses
 GET /analyses/{analysis_id}
 
 Consultas combinadas:
-GET /packets
+GET /packets?analysis_ids=…&protocol=…&min_size=…&max_size=…
+             &source=…&destination=…
+GET /packets/statistics (mesmos parâmetros, sem sort/cursor)
 GET /endpoints/source
 GET /endpoints/destination
 GET /endpoints/source/ports
@@ -586,8 +595,17 @@ A fase 2 (frontend) da página Dispositivos foi implementada e
 aprovada pelo utilizador em 2026-12-04; ver docs/checkpoint.md,
 secção 16.
 
-Próximo passo proposto: filtros na tabela de pacotes (backend
-primeiro). Pendente menor no frontend: mensagem própria para
+Os filtros da tabela de pacotes (backend e frontend) foram
+implementados e aprovados em 2026-12-04; ver docs/checkpoint.md,
+secção 17. A escolha de colunas visíveis foi retirada do plano
+pelo utilizador.
+
+As estatísticas da seleção filtrada foram implementadas em
+2026-12-04 e aprovadas em 2026-12-15; ver docs/checkpoint.md,
+secção 18.
+
+Próximo passo: comunicações/topologia
+(tabela communications existente). Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):
@@ -683,9 +701,10 @@ Não alterar versões diretamente na base para contornar isso.
 019_module_execution_cycles.sql
 020_capture_cleanup_retries.sql
 021_device_mac_indexes.sql
+022_packet_filter_indexes.sql
 ```
 
-018 a 021 já foram aplicadas na instalação atual.
+018 a 022 já foram aplicadas na instalação atual.
 
 Lista de fabricantes: importada a partir de /usr/share/ieee-data
 (pacote ieee-data 20240722) com
@@ -799,10 +818,10 @@ endpoints e páginas atuais da V2.
 #### 2. Pacotes e filtros
 
 - Filtros: protocolo (seleção múltipla), intervalo de tamanho,
-  origem e destino.
+  origem e destino. Implementados em 2026-12-04.
 - Estatísticas da seleção filtrada: intervalo temporal, tamanhos e
-  distribuição de protocolos.
-- Escolha das colunas visíveis.
+  distribuição de protocolos. Implementadas em 2026-12-04.
+- Escolha das colunas visíveis: retirada do plano pelo utilizador.
 
 #### 3. Painel de análise
 
@@ -820,8 +839,7 @@ endpoints e páginas atuais da V2.
 #### 4. Inventário de dispositivos
 
 - MAC → fabricante (OUI IEEE), com os IPs associados a cada MAC.
-  O esquema V2 já tem mac_vendor_prefixes, mac_vendor_sources e
-  arp_observations, ainda sem utilização.
+  Implementado na página Dispositivos (2026-12-04).
 - Estimativa do sistema operativo por TTL e classe de fabricante
   DHCP.
 - Indícios de firmware/versões (HTTP, SNMP, Modbus, EtherNet/IP,
@@ -890,7 +908,8 @@ Não copiar diretamente; redesenhar:
 
 1. Página Dispositivos: MAC → fabricante + ARP (passivo e
    offline). Concluída em 2026-12-04 (fases 1 e 2).
-2. Filtros na tabela de pacotes (backend primeiro).
+2. Filtros na tabela de pacotes e estatísticas da seleção
+   filtrada. Concluídos em 2026-12-04, aprovados em 2026-12-15.
 3. Comunicações/topologia (tabela communications existente).
 4. Observações de segurança, com redação neutra.
 5. Protocolos OT além de Modbus.

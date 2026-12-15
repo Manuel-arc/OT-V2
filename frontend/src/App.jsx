@@ -27,6 +27,13 @@ import ProtocolDistribution from "./ProtocolDistribution";
 import UploadPage from "./UploadPage";
 import ModbusPage from "./ModbusPage";
 import DevicesPage from "./DevicesPage";
+import PacketFilterBar from "./PacketFilters";
+import PacketStatistics from "./PacketStatistics";
+import {
+  filtersKey,
+  readFiltersFromUrl,
+  writeFiltersToUrl,
+} from "./packetFilterUrl";
 
 
 // ============================================================
@@ -133,20 +140,26 @@ function getSortDescription(sort) {
 function PacketPage() {
   const [packets, setPackets] = useState([]);
   const [totalPackets, setTotalPackets] = useState(null);
+  const [matchedPackets, setMatchedPackets] = useState(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  const [navigation, setNavigation] = useState({
+  const [navigation, setNavigation] = useState(() => ({
     sort: "time",
     cursors: [null],
-  });
+    filters: readFiltersFromUrl(),
+  }));
 
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState(null);
   const [retry, setRetry] = useState(0);
 
-  const { sort, cursors } = navigation;
+  const { sort, cursors, filters } = navigation;
+
+  // Chave estável dos filtros para as dependências do efeito.
+  const appliedFiltersKey = filtersKey(filters);
+  const filtersActive = appliedFiltersKey !== "";
 
   const pageNumber = cursors.length;
   const currentCursor = cursors[cursors.length - 1];
@@ -183,6 +196,12 @@ function PacketPage() {
         params.append("analysis_ids", id);
       }
 
+      for (const [name, value] of new URLSearchParams(
+        appliedFiltersKey,
+      )) {
+        params.append(name, value);
+      }
+
       if (currentCursor !== null) {
         params.set("cursor", currentCursor);
       }
@@ -213,6 +232,8 @@ function PacketPage() {
           typeof data.has_more !== "boolean" ||
           !Number.isInteger(data.total_packets) ||
           data.total_packets < 0 ||
+          !Number.isInteger(data.matched_packets) ||
+          data.matched_packets < 0 ||
           (
             data.has_more &&
             (
@@ -227,6 +248,7 @@ function PacketPage() {
         if (!controller.signal.aborted) {
           setPackets(data.items);
           setTotalPackets(data.total_packets);
+          setMatchedPackets(data.matched_packets);
           setHasMore(data.has_more);
           setNextCursor(data.next_cursor);
         }
@@ -246,7 +268,27 @@ function PacketPage() {
     loadPackets();
 
     return () => controller.abort();
-  }, [sort, currentCursor, retry]);
+  }, [sort, currentCursor, appliedFiltersKey, retry]);
+
+
+  // ----------------------------------------------------------
+  // FILTROS
+  // ----------------------------------------------------------
+
+  function applyFilters(nextFilters) {
+    writeFiltersToUrl(nextFilters);
+
+    setLoading(true);
+    setPackets([]);
+    setMatchedPackets(null);
+
+    // Os cursores pertencem aos filtros anteriores.
+    setNavigation((previous) => ({
+      ...previous,
+      cursors: [null],
+      filters: nextFilters,
+    }));
+  }
 
 
   // ----------------------------------------------------------
@@ -267,10 +309,11 @@ function PacketPage() {
     setLoading(true);
     setPackets([]);
 
-    setNavigation({
+    setNavigation((previous) => ({
+      ...previous,
       sort: nextSort,
       cursors: [null],
-    });
+    }));
   }
 
 
@@ -358,6 +401,13 @@ function PacketPage() {
           </Typography>
         )}
       </Box>
+
+      <PacketFilterBar
+        analysisIds={ANALYSIS_IDS}
+        applied={filters}
+        onApply={applyFilters}
+        disabled={loading}
+      />
 
       {error && (
         <Alert
@@ -497,7 +547,9 @@ function PacketPage() {
                       ? "A carregar pacotes…"
                       : error
                         ? "Os dados não puderam ser carregados."
-                        : "Não existem pacotes nesta seleção."}
+                        : filtersActive
+                          ? "Nenhum pacote corresponde aos filtros."
+                          : "Não existem pacotes nesta seleção."}
                   </TableCell>
                 </TableRow>
               )}
@@ -534,7 +586,7 @@ function PacketPage() {
                       : "pacotes apresentados"
                   }`}
 
-            {totalPackets !== null && (
+            {totalPackets !== null && !filtersActive && (
               <>
                 {" · "}
                 {totalPackets.toLocaleString("pt-PT")}{" "}
@@ -543,6 +595,19 @@ function PacketPage() {
                   : "pacotes no total"}
               </>
             )}
+
+            {totalPackets !== null &&
+              matchedPackets !== null &&
+              filtersActive && (
+                <>
+                  {" · "}
+                  {matchedPackets.toLocaleString("pt-PT")} de{" "}
+                  {totalPackets.toLocaleString("pt-PT")}{" "}
+                  {matchedPackets === 1
+                    ? "pacote corresponde aos filtros"
+                    : "pacotes correspondem aos filtros"}
+                </>
+              )}
           </Typography>
 
           <Stack direction="row" spacing={1}>
@@ -569,6 +634,15 @@ function PacketPage() {
           </Stack>
         </Stack>
       </Paper>
+
+      <Box sx={{ mt: 2 }}>
+        <PacketStatistics
+          analysisIds={ANALYSIS_IDS}
+          filterQuery={appliedFiltersKey}
+          filtersActive={filtersActive}
+          formatTimestamp={formatTimestamp}
+        />
+      </Box>
 
       <EndpointTables analysisIds={ANALYSIS_IDS} />
 

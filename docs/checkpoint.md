@@ -436,3 +436,63 @@ Ramo `feature/devices-page`. Redação e apresentação aprovadas pelo utilizado
 - Sem filtros (por fabricante, IP ou etiquetas) nem pesquisa por MAC.
 - O remetente ARP que nunca aparece em cabeçalhos Ethernet não é uma linha da tabela; a divergência aparece no MAC de origem Ethernet.
 - Navegação entre vistas continua a recarregar a página.
+
+## 17. Filtros da tabela de pacotes (2026-12-04)
+
+Ramo `feature/devices-page`. Aprovado pelo utilizador em 2026-12-04 ("tudo a funcionar como pretendido"). A escolha de colunas visíveis foi retirada do plano.
+
+### Alterações
+
+- `backend/packet_filters.py` (novo, funções puras): validação e normalização dos filtros e geração dos fragmentos SQL parametrizados.
+  - Protocolo: até 20 valores, repetidos ignorados, comparados com `COALESCE(primary_protocol, 'unknown')` (OR entre valores).
+  - Tamanho mínimo/máximo sobre `wire_length`; mínimo maior do que o máximo → 422.
+  - Origem/destino: MAC (formatos `:`, `-`, `.` ou sem separador) → `src_mac`/`dst_mac`; caso contrário IP ou rede CIDR → `src_ip`/`dst_ip <<= rede`. Redes com bits de host são normalizadas (`198.51.100.77/24` → `198.51.100.0/24`); um IP isolado é devolvido sem prefixo. Valor inválido → 422 com mensagem em português.
+  - Todos os filtros combinam-se com AND. Pacotes sem IP (ex.: ARP) não correspondem a filtros de origem/destino por IP.
+- `GET /packets`: parâmetros `protocol` (repetível), `min_size`, `max_size`, `source`, `destination`. A resposta inclui `matched_packets` (contagem com filtros, sem o cursor; igual a `total_packets` sem filtros), `filters_active` e `filters` (valores normalizados e tipo de endereço).
+- Cursor combinado: passa a incluir a assinatura dos filtros (SHA-256 dos filtros normalizados; `null` sem filtros, compatível com cursores anteriores). Cursor de outros filtros → 422.
+- `backend/sql/022_packet_filter_indexes.sql` (aplicada): `(analysis_id, src_ip)`, `(analysis_id, dst_ip)` e `(analysis_id, COALESCE(primary_protocol, 'unknown'))`.
+- Frontend:
+  - `frontend/src/PacketFilters.jsx` (novo): barra de filtros acima da tabela — Protocolo (seleção múltipla com o número de pacotes de cada protocolo na seleção, a partir de `/protocol-distribution`), Origem, Destino, Tamanho mín./máx.; botões "Aplicar filtros" e "Limpar"; validação local dos tamanhos; indicação "Alterações por aplicar".
+  - `frontend/src/packetFilterUrl.js` (novo): leitura/escrita dos filtros no endereço da página (mesmos nomes da API).
+  - `frontend/src/App.jsx`: aplicar ou limpar filtros volta à primeira página; rodapé "N de M pacotes correspondem aos filtros"; tabela vazia → "Nenhum pacote corresponde aos filtros."; erros 422 da API apresentados no alerta existente.
+
+### Testes
+
+- `backend/tests/test_packet_filters.py` (novo): 13 testes (formatos de MAC, IPv4/IPv6, normalização CIDR, valores vazios/inválidos, protocolos, intervalo de tamanho, assinatura independente da forma de escrita, SQL gerado). Total: 124 testes unitários.
+- `python -m tools.validate_packet_filters <referência> --confirm-exclusive` (novo), base e TShark reais com a captura de `tools/create_arp_fixture.py`: cada cenário comparado com frames fixos e com um oráculo independente em Python, nas três ordenações, percorrendo todas as páginas com `limit=2` (sem repetições, `matched_packets` constante e igual ao número devolvido). Cenários: sem filtros; protocolo (um, vários, inexistente); tamanhos; IP e CIDR (incluindo multicast e normalização); MAC em vários formatos; combinações; cursor de outros filtros → 422; filtros inválidos → 422; seleção combinada com a referência. Aprovado; captura temporária removida.
+- `oxlint` sem avisos; `vite build` concluído. Verificação visual em Chromium headless (filtros vindos do endereço e mensagem de erro de endereço inválido).
+
+### Limites
+
+- `matched_packets` é recalculado em cada página (contagem completa da seleção filtrada); desempenho não medido em capturas grandes.
+- Sem filtro por porta, por intervalo temporal ou "origem ou destino" (qualquer sentido).
+- O filtro de protocolo usa apenas o protocolo principal (o mesmo da coluna Protocolo), não a pilha completa.
+- O botão "Tentar novamente" do alerta também aparece em erros de validação dos filtros.
+
+## 18. Estatísticas da seleção filtrada (2026-12-04)
+
+Ramo `feature/devices-page`. Iniciado após a aprovação dos filtros (secção 17); aprovado pelo utilizador em 2026-12-15 (painel colocado a seguir à tabela, a pedido do utilizador).
+
+### Alterações
+
+- `backend/main.py`:
+  - `parse_packet_filters()` e `load_packet_selection()` (novos): validação dos filtros e da seleção partilhada por `/packets` e `/packets/statistics` (mesmas respostas 404/409/422 de antes).
+  - `GET /packets/statistics` (novo), com os mesmos parâmetros de seleção e filtros de `/packets`. Devolve `total_packets`, `matched_packets`, `filters_active`, `filters` e:
+    - `time`: `first_seen`, `last_seen`, `duration_seconds` (texto com a precisão original);
+    - `sizes`: `min`, `max`, `mean` (2 casas, texto), `median` (`PERCENTILE_DISC(0.5)`: valor real observado) e `total_bytes`, sobre `wire_length`;
+    - `protocols`: por protocolo principal, `packet_count`, `byte_count`, `packet_percentage` e `byte_percentage` (2 casas), por número de pacotes decrescente e nome.
+    - Sem pacotes correspondentes: `time` e `sizes` nulos, `protocols` vazio.
+- `frontend/src/PacketStatistics.jsx` (novo): painel a seguir à tabela de pacotes (antes das tabelas de origens/destinos) — "Estatísticas da seleção" ou "Estatísticas da seleção filtrada"; intervalo temporal (primeiro, último, duração em d/h/min/s, "N de M" pacotes), tamanho do frame (mínimo, mediana, média, máximo, total) e protocolo principal (10 primeiros com barra de percentagem; bytes ao passar o rato). Aviso "relógios não corrigidos" em seleção múltipla. Durante novos pedidos mantém os valores anteriores atenuados.
+- `frontend/src/App.jsx`: painel ligado aos filtros aplicados.
+
+### Testes
+
+- `tools/validate_packet_filters.py`, cenário 10: estatísticas comparadas com um oráculo em Python para 7 conjuntos de filtros (incluindo resultado vazio), na análise temporária e em seleção combinada com a referência; valores fixos da captura sintética (42/52/46,29/42/648 bytes, duração 0,013 s); coerência com `matched_packets` da tabela; filtros inválidos → 422. Os cenários 1–9 continuam aprovados.
+- 124 testes unitários; `oxlint` sem avisos; `vite build` concluído; verificação visual em Chromium headless (seleção filtrada e seleção de 3 capturas).
+
+### Limites
+
+- A distribuição de protocolos usa apenas o protocolo principal.
+- Duração e intervalo em seleção múltipla somam relógios de capturas diferentes, sem correção.
+- Cada alteração de filtros faz três consultas completas à seleção filtrada (contagem da tabela, resumo e protocolos); desempenho não medido em capturas grandes.
+- Sem histograma de tamanhos (previsto no "Painel de análise" da V1).
