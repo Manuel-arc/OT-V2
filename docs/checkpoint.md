@@ -499,7 +499,7 @@ Ramo `feature/devices-page`. Iniciado após a aprovação dos filtros (secção 
 
 ## 19. Comunicações entre IPs — fase 1, backend (2026-12-15)
 
-Ramo `feature/devices-page`. Decisões aprovadas pelo utilizador: cálculo a pedido a partir de `packet_summaries` (sem nova análise; a tabela `communications` continua por usar); uma linha por par de IPs com os dois sentidos; tráfego sem IP fora das conversas e do grafo, contado à parte; grafo com Cytoscape.js na fase 3. A aguardar aprovação.
+Ramo `feature/devices-page`. Decisões aprovadas pelo utilizador: cálculo a pedido a partir de `packet_summaries` (sem nova análise; a tabela `communications` continua por usar); uma linha por par de IPs com os dois sentidos; tráfego sem IP fora das conversas e do grafo, contado à parte; grafo com Cytoscape.js na fase 3. Aprovada em 2026-12-17.
 
 ### Alterações
 
@@ -524,3 +524,29 @@ Ramo `feature/devices-page`. Decisões aprovadas pelo utilizador: cálculo a ped
 - Fluxos com portas efémeras geram uma linha por ligação.
 - Agregação completa da seleção em cada pedido; desempenho não medido em capturas grandes.
 - O grafo usa duas consultas sobre a mesma CTE (nós e ligações) e uma contagem total.
+
+## 20. Comunicações entre IPs — fase 2, frontend (2026-12-17)
+
+Ramo `feature/devices-page`. A aguardar aprovação.
+
+### Alterações
+
+- `frontend/src/CommunicationsPage.jsx` (novo):
+  - Tabela de conversas: par (A e B), pacotes e bytes totais e por sentido, até 3 protocolos principais (restantes em dica), primeiro/último registo, links para os pacotes e, em seleções múltiplas, número de capturas.
+  - Ordenação pelos cabeçalhos (endereços, pacotes, bytes, primeiro e último registo), paginação de 50 e linha vazia distinta para "sem comunicações" e "nenhuma conversa corresponde aos filtros".
+  - Barra de filtros: protocolo (lista da seleção com contagens), endereço (IP ou rede CIDR em qualquer lado) e mínimo de pacotes; aplicar/limpar como na tabela de pacotes. Filtros e ordenação guardados no endereço da página (`address`, `protocol`, `min_packets`, `sort`).
+  - Avisos: pacotes sem IP excluídos (com o total da seleção) e vista combinada sem deduplicação.
+  - Linha expansível com os fluxos da conversa (`/communications/flows`, paginação de 20), respeitando o filtro de protocolo.
+  - Links "A → B" e "B → A" (na linha e no detalhe) abrem a tabela de pacotes com `source`, `destination` e os protocolos filtrados.
+- `frontend/src/App.jsx`: botão "Comunicações" na navegação e `view=communications`.
+
+### Testes
+
+- `npm run lint` e `npm run build` sem erros.
+- Chromium sem interface (via CDP): seleção combinada MODBUS + referência (2 conversas, totais e sentidos iguais à API); filtros vindos do endereço (`protocol=modbus&min_packets=10`) repostos na barra; linha expandida com o fluxo tcp 502 ↔ 2582 (140 / 141 pacotes); os links levam à tabela de pacotes com 140 e 141 pacotes, iguais aos do fluxo; captura com ARP mostra o aviso de 8 de 14 pacotes sem IP; MAC no filtro de endereço mostra o erro 422 da API.
+
+### Limites
+
+- Os links filtram por origem e destino (um sentido de cada vez); a tabela de pacotes não tem filtro "entre A e B".
+- O filtro de endereço não passa para os links: o par já é fixo.
+- Funções de formatação e pedidos repetidas de `DevicesPage.jsx` (padrão atual das páginas).

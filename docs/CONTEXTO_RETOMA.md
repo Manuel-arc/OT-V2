@@ -223,6 +223,15 @@ Limitações:
   mínimo de pacotes. Detalhe por portas de cada lado e grafo com
   limite de nós/ligações. Ver docs/checkpoint.md, secção 19.
 
+### Comunicações (fase 2, frontend)
+
+- Página "Comunicações" (view=communications): tabela de conversas
+  com ordenação, paginação e filtros (endereço, protocolo, mínimo de
+  pacotes) guardados no endereço da página.
+- Linha expansível com os fluxos por portas; links "A → B" e
+  "B → A" abrem a tabela de pacotes filtrada por origem, destino e
+  protocolos filtrados. Ver docs/checkpoint.md, secção 20.
+
 ### Seleção múltipla
 
 - Uma ou várias capturas.
@@ -627,11 +636,12 @@ Comunicações/topologia, decisões aprovadas em 2026-12-15:
 cálculo a pedido a partir de packet_summaries; uma linha por par de
 IPs com os dois sentidos; tráfego sem IP fora do grafo (contado à
 parte); grafo com Cytoscape.js (fase 3). Fase 1 (backend)
-implementada em 2026-12-15, a aguardar aprovação; ver
-docs/checkpoint.md, secção 19.
+implementada em 2026-12-15 e aprovada em 2026-12-17; ver
+docs/checkpoint.md, secção 19. Fase 2 (frontend, página
+"Comunicações") implementada em 2026-12-17; ver docs/checkpoint.md,
+secção 20.
 
-Próximo passo após aprovação: fase 2 (página "Comunicações" com a
-tabela). Depois, fase 3 (grafo). Pendente menor no frontend: mensagem própria para
+Próximo passo: fase 3 (grafo com Cytoscape.js). Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):

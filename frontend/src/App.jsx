@@ -27,6 +27,7 @@ import ProtocolDistribution from "./ProtocolDistribution";
 import UploadPage from "./UploadPage";
 import ModbusPage from "./ModbusPage";
 import DevicesPage from "./DevicesPage";
+import CommunicationsPage from "./CommunicationsPage";
 import PacketFilterBar from "./PacketFilters";
 import PacketStatistics from "./PacketStatistics";
 import {
@@ -659,7 +660,7 @@ function PacketPage() {
 export default function App() {
   const requestedView = pageParams.get("view");
 
-  const view = ["upload", "modbus", "devices"].includes(requestedView)
+  const view = ["upload", "modbus", "devices", "communications"].includes(requestedView)
     ? requestedView
     : "packets";
 
@@ -716,6 +717,14 @@ export default function App() {
           >
             Dispositivos
           </Button>
+
+          <Button
+            component="a"
+            href={pageHref("communications")}
+            variant={view === "communications" ? "outlined" : "text"}
+          >
+            Comunicações
+          </Button>
         </Stack>
 
         {view !== "upload" && (
@@ -733,6 +742,11 @@ export default function App() {
         </Container>
       ) : view === "devices" ? (
         <DevicesPage
+          key={ANALYSIS_IDS.join(",")}
+          analysisIds={ANALYSIS_IDS}
+        />
+      ) : view === "communications" ? (
+        <CommunicationsPage
           key={ANALYSIS_IDS.join(",")}
           analysisIds={ANALYSIS_IDS}
         />
