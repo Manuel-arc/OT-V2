@@ -107,7 +107,29 @@ A fila atual usa PostgreSQL.
 
 ## 4. Arranque
 
-### PostgreSQL
+### Automático (um só terminal)
+
+```bash
+cd ~/OT-V2
+./start.sh
+```
+
+- Inicia o Docker e o PostgreSQL (pode pedir a palavra-passe sudo),
+  espera que a base esteja pronta e, se faltar, corre `npm ci` no
+  frontend.
+- Arranca a API (8001, --reload), o worker (--continuous) e o
+  frontend (5174); registos em logs/api.log, logs/worker.log e
+  logs/frontend.log, mostrados também no terminal com prefixo.
+- Recusa arrancar se as portas 8001/5174 estiverem ocupadas ou se
+  já houver um worker ativo.
+- Ctrl+C para a API, o worker e o frontend (SIGINT, como o Ctrl+C
+  manual); o PostgreSQL continua ativo. Se um dos três terminar
+  sozinho, os outros são parados.
+- Não aplica migrações nem cria o .env ou o .venv.
+
+### Manual (terminais separados)
+
+#### PostgreSQL
 
 ```bash
 sudo systemctl start docker
@@ -115,7 +137,7 @@ cd ~/OT-V2
 sudo docker compose up -d postgres
 ```
 
-### API — terminal separado
+#### API — terminal separado
 
 ```bash
 cd ~/OT-V2
@@ -127,7 +149,7 @@ python3 -m uvicorn backend.main:app \
 Documentação:
 http://127.0.0.1:8001/docs
 
-### Worker — terminal separado
+#### Worker — terminal separado
 
 ```bash
 cd ~/OT-V2
@@ -135,7 +157,7 @@ source .venv/bin/activate
 python3 -m backend.worker --continuous
 ```
 
-### Frontend — terminal separado
+#### Frontend — terminal separado
 
 ```bash
 cd ~/OT-V2/frontend
@@ -653,11 +675,11 @@ implementada em 2026-12-15 e aprovada em 2026-12-17; ver
 docs/checkpoint.md, secção 19. Fase 2 (frontend, página
 "Comunicações") implementada em 2026-12-17; ver docs/checkpoint.md,
 secção 20. Fase 3 (grafo com Cytoscape.js) implementada em
-2026-12-17; fases 2 e 3 a aguardar aprovação e commit; ver
+2026-12-17; fases 2 e 3 aprovadas e registadas em commits separados
+em 2026-12-17 (sem push nem merge para main); ver
 docs/checkpoint.md, secção 21.
 
-Próximo passo após aprovação: commit das fases 2 e 3 (quando o
-utilizador indicar) e escolha da próxima funcionalidade. Pendente menor no frontend: mensagem própria para
+Próximo passo: escolha da próxima funcionalidade com o utilizador. Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):

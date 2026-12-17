@@ -527,7 +527,7 @@ Ramo `feature/devices-page`. Decisões aprovadas pelo utilizador: cálculo a ped
 
 ## 20. Comunicações entre IPs — fase 2, frontend (2026-12-17)
 
-Ramo `feature/devices-page`. A aguardar aprovação.
+Ramo `feature/devices-page`. Aprovada em 2026-12-17.
 
 ### Alterações
 
@@ -553,7 +553,7 @@ Ramo `feature/devices-page`. A aguardar aprovação.
 
 ## 21. Comunicações entre IPs — fase 3, grafo (2026-12-17)
 
-Ramo `feature/devices-page`. A aguardar aprovação.
+Ramo `feature/devices-page`. Aprovada em 2026-12-17.
 
 ### Alterações
 
