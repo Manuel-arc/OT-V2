@@ -496,3 +496,31 @@ Ramo `feature/devices-page`. Iniciado após a aprovação dos filtros (secção 
 - Duração e intervalo em seleção múltipla somam relógios de capturas diferentes, sem correção.
 - Cada alteração de filtros faz três consultas completas à seleção filtrada (contagem da tabela, resumo e protocolos); desempenho não medido em capturas grandes.
 - Sem histograma de tamanhos (previsto no "Painel de análise" da V1).
+
+## 19. Comunicações entre IPs — fase 1, backend (2026-12-15)
+
+Ramo `feature/devices-page`. Decisões aprovadas pelo utilizador: cálculo a pedido a partir de `packet_summaries` (sem nova análise; a tabela `communications` continua por usar); uma linha por par de IPs com os dois sentidos; tráfego sem IP fora das conversas e do grafo, contado à parte; grafo com Cytoscape.js na fase 3. A aguardar aprovação.
+
+### Alterações
+
+- `backend/communications.py` (novo, funções puras): filtros (endereço IP/CIDR em qualquer lado — MAC recusado; protocolo; mínimo de pacotes), ordenações e `normalize_pair()` (dois IPs individuais na ordem do INET do PostgreSQL: IPv4 antes de IPv6).
+- `backend/main.py`:
+  - CTE comum `conversations`: por par `LEAST/GREATEST(src_ip, dst_ip)`, pacotes e bytes totais e por sentido (a→b quando a origem é a), primeiro/último registo e número de análises. Pacotes sem IP de origem ou destino excluídos. Filtros aplicados a cada pacote; o mínimo de pacotes à conversa.
+  - `GET /communications`: lista paginada (offset, até 200), ordenações `packets`, `bytes`, `first_seen`, `last_seen`, `address`, sempre desempatadas pelo par; protocolos principais de cada conversa da página; contexto com `total_packets`, `packets_without_ip` (respeita o filtro de protocolo) e filtros normalizados.
+  - `GET /communications/flows?a=&b=`: detalhe de uma conversa (ordem de a e b indiferente) por transporte, porta do lado a, porta do lado b e protocolo, com os dois sentidos; 404 se o par não foi observado; 422 para redes ou valores inválidos.
+  - `GET /communications/graph`: nós (pacotes/bytes enviados e recebidos, número de conversas) e ligações. Com mais nós do que `max_nodes` (150, até 500) mantém os IPs com mais pacotes; ligações só entre nós mantidos, até `max_edges` (1000, até 5000). Devolve `total_nodes`, `total_edges`, `nodes_truncated`, `edges_truncated` e `edges_dropped_by_edge_limit`.
+  - `parse_communication_filters()`/`communication_context()`; reutiliza `load_packet_selection()` (mesmos 404/409/422).
+- Sem migração: usa os índices de 022 (IP de origem/destino e protocolo).
+
+### Testes
+
+- `backend/tests/test_communications.py` (novo): 12 testes (filtros, normalização, MAC recusado, mínimo de pacotes, ordem dos pares IPv4/IPv6, ordenações determinísticas).
+- `python -m tools.validate_communications <referência> --confirm-exclusive` (novo), base e TShark reais com uma captura gerada no próprio validador (TCP/UDP nos dois sentidos, ICMP sem portas, IP para si próprio, IPv6, ARP e EtherType 0x8892): cada cenário comparado com valores fixos e com um oráculo em Python; 5 ordenações com `limit=2`; filtros por IP, CIDR (incluindo rede só do lado b), IPv6, protocolo, mínimo e combinações; fluxos por portas (ordem a/b indiferente, paginação, 404/422); grafo completo, com `max_nodes=3` e `max_edges=2`; seleção combinada com a referência; 422 para filtros inválidos. Aprovado. Verificado também que falha com um oráculo errado (sentidos trocados). Captura temporária removida.
+
+### Limites
+
+- Conversas por IP, não por MAC: tráfego só de camada 2 aparece apenas como contagem.
+- A conversa de um IP consigo próprio conta como a→b (enviado) e como uma conversa do nó.
+- Fluxos com portas efémeras geram uma linha por ligação.
+- Agregação completa da seleção em cada pedido; desempenho não medido em capturas grandes.
+- O grafo usa duas consultas sobre a mesma CTE (nós e ligações) e uma contagem total.

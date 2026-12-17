@@ -22,6 +22,13 @@ from psycopg.rows import dict_row
 
 from .devices import InvalidMac, mac_flags, normalize_mac
 from .packet_filters import InvalidPacketFilter, build_packet_filters
+from .communications import (
+    COMMUNICATION_ORDER_SQL,
+    PAIR_SQL,
+    InvalidCommunicationFilter,
+    build_communication_filters,
+    normalize_pair,
+)
 from .capture_cleanup import (
     COMPLETED as CLEANUP_COMPLETED,
     FAILED as CLEANUP_FAILED,
@@ -2861,4 +2868,478 @@ def list_device_ips(
         "items": items,
         "has_more": has_more,
         "next_offset": offset + limit if has_more else None,
+    }
+
+
+# ============================================================
+# COMUNICAÇÕES ENTRE IPS
+# ============================================================
+
+CommunicationSort = Literal[
+    "packets",
+    "bytes",
+    "first_seen",
+    "last_seen",
+    "address",
+]
+
+
+def parse_communication_filters(address, protocol, min_packets):
+    try:
+        return build_communication_filters(
+            address=address,
+            protocols=protocol,
+            min_packets=min_packets,
+        )
+    except InvalidCommunicationFilter as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+
+def conversations_cte(
+    selected_ids,
+    filters,
+    extra_conditions=(),
+    extra_parameters=(),
+):
+    """CTE "conversations": uma linha por par de IPs (a < b)."""
+
+    conditions, parameters = filters.packet_conditions("p")
+    conditions = [*conditions, *extra_conditions]
+    parameters = [*parameters, *extra_parameters]
+
+    sql = f"""
+        conversations AS (
+            SELECT
+                ip_a,
+                ip_b,
+                COUNT(*)::bigint AS packet_count,
+                SUM(wire_length)::bigint AS byte_count,
+                COUNT(*) FILTER (WHERE src_ip = ip_a)::bigint
+                    AS packets_a_to_b,
+                COUNT(*) FILTER (WHERE src_ip <> ip_a)::bigint
+                    AS packets_b_to_a,
+                COALESCE(SUM(wire_length) FILTER (
+                    WHERE src_ip = ip_a), 0)::bigint AS bytes_a_to_b,
+                COALESCE(SUM(wire_length) FILTER (
+                    WHERE src_ip <> ip_a), 0)::bigint AS bytes_b_to_a,
+                MIN(timestamp) AS first_seen,
+                MAX(timestamp) AS last_seen,
+                COUNT(DISTINCT analysis_id)::int AS analysis_count
+            FROM (
+                SELECT
+                    p.analysis_id,
+                    p.src_ip,
+                    p.wire_length,
+                    p.timestamp,
+                    {PAIR_SQL.format(alias="p")}
+                FROM packet_summaries p
+                WHERE p.analysis_id = ANY(%s::uuid[])
+                  AND {" AND ".join(conditions)}
+            ) pairs
+            GROUP BY ip_a, ip_b
+            HAVING COUNT(*) >= %s
+        )
+    """
+
+    return sql, [selected_ids, *parameters, filters.min_packets]
+
+
+CONVERSATION_COLUMNS = """
+    host(ip_a) AS ip_a,
+    host(ip_b) AS ip_b,
+    packet_count,
+    byte_count,
+    packets_a_to_b,
+    packets_b_to_a,
+    bytes_a_to_b,
+    bytes_b_to_a,
+    first_seen::text AS first_seen,
+    last_seen::text AS last_seen,
+    analysis_count
+"""
+
+
+def communication_context(connection, selected_ids, filters):
+    """Totais da seleção e pacotes sem par de IPs."""
+
+    total_packets = load_packet_selection(connection, selected_ids)
+
+    conditions = [
+        "p.analysis_id = ANY(%s::uuid[])",
+        "(p.src_ip IS NULL OR p.dst_ip IS NULL)",
+    ]
+    parameters = [selected_ids]
+
+    if filters.protocols:
+        conditions.append(
+            "COALESCE(p.primary_protocol, 'unknown') = ANY(%s::text[])"
+        )
+        parameters.append(list(filters.protocols))
+
+    without_ip = connection.execute(
+        f"""
+        SELECT COUNT(*)::bigint AS total
+        FROM packet_summaries p
+        WHERE {" AND ".join(conditions)}
+        """,
+        parameters,
+    ).fetchone()["total"]
+
+    return {
+        "analysis_ids": selected_ids,
+        "capture_count": len(selected_ids),
+        "total_packets": total_packets,
+        # Com filtro de protocolo, apenas os pacotes desse protocolo.
+        "packets_without_ip": without_ip,
+        "filters_active": filters.active,
+        "filters": filters.as_dict(),
+    }
+
+
+@app.get("/communications")
+def list_communications(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    sort: CommunicationSort = "packets",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    address: str | None = Query(default=None, max_length=64),
+    protocol: list[str] = Query(default=[], max_length=20),
+    min_packets: int = Query(default=1, ge=1),
+):
+    """Conversas entre pares de IPs, com os dois sentidos."""
+
+    selected_ids = sorted(set(analysis_ids), key=str)
+    filters = parse_communication_filters(address, protocol, min_packets)
+    cte, parameters = conversations_cte(selected_ids, filters)
+
+    with connect() as connection:
+        context = communication_context(connection, selected_ids, filters)
+
+        rows = connection.execute(
+            f"""
+            WITH {cte}
+            SELECT
+                {CONVERSATION_COLUMNS},
+                COUNT(*) OVER () AS total_conversations
+            FROM conversations
+            ORDER BY {COMMUNICATION_ORDER_SQL[sort]}
+            LIMIT %s OFFSET %s
+            """,
+            [*parameters, limit + 1, offset],
+        ).fetchall()
+
+        has_more = len(rows) > limit
+        page = rows[:limit]
+
+        protocols = {}
+
+        if page:
+            conditions, filter_parameters = filters.packet_conditions("p")
+
+            for row in connection.execute(
+                f"""
+                SELECT
+                    host(pairs.ip_a) AS ip_a,
+                    host(pairs.ip_b) AS ip_b,
+                    pairs.protocol,
+                    COUNT(*)::bigint AS packet_count
+                FROM (
+                    SELECT
+                        {PAIR_SQL.format(alias="p")},
+                        COALESCE(p.primary_protocol, 'unknown')
+                            AS protocol
+                    FROM packet_summaries p
+                    WHERE p.analysis_id = ANY(%s::uuid[])
+                      AND {" AND ".join(conditions)}
+                ) pairs
+                JOIN unnest(%s::inet[], %s::inet[])
+                    AS page(ip_a, ip_b)
+                  ON page.ip_a = pairs.ip_a
+                 AND page.ip_b = pairs.ip_b
+                GROUP BY pairs.ip_a, pairs.ip_b, pairs.protocol
+                ORDER BY packet_count DESC, pairs.protocol COLLATE "C"
+                """,
+                [
+                    selected_ids,
+                    *filter_parameters,
+                    [row["ip_a"] for row in page],
+                    [row["ip_b"] for row in page],
+                ],
+            ).fetchall():
+                protocols.setdefault(
+                    (row["ip_a"], row["ip_b"]), [],
+                ).append({
+                    "protocol": row["protocol"],
+                    "packet_count": row["packet_count"],
+                })
+
+    items = []
+
+    for row in page:
+        item = dict(row)
+        item.pop("total_conversations")
+        item["protocols"] = protocols.get((row["ip_a"], row["ip_b"]), [])
+        items.append(item)
+
+    return {
+        **context,
+        "sort": sort,
+        "total": page[0]["total_conversations"] if page else 0,
+        "items": items,
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+
+@app.get("/communications/flows")
+def list_communication_flows(
+    a: str = Query(max_length=64),
+    b: str = Query(max_length=64),
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    protocol: list[str] = Query(default=[], max_length=20),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    """
+    Detalhe de uma conversa: uma linha por transporte, porta do lado
+    a, porta do lado b e protocolo, com os dois sentidos.
+    """
+
+    selected_ids = sorted(set(analysis_ids), key=str)
+
+    try:
+        ip_a, ip_b = normalize_pair(a, b)
+    except InvalidCommunicationFilter as error:
+        raise HTTPException(status_code=422, detail=str(error))
+
+    filters = parse_communication_filters(None, protocol, 1)
+    conditions, filter_parameters = filters.packet_conditions("p")
+
+    pair_condition = (
+        "LEAST(p.src_ip, p.dst_ip) = %s::inet "
+        "AND GREATEST(p.src_ip, p.dst_ip) = %s::inet"
+    )
+    cte, parameters = conversations_cte(
+        selected_ids, filters, [pair_condition], [ip_a, ip_b],
+    )
+
+    with connect() as connection:
+        load_packet_selection(connection, selected_ids)
+
+        conversation = connection.execute(
+            f"""
+            WITH {cte}
+            SELECT {CONVERSATION_COLUMNS}
+            FROM conversations
+            """,
+            parameters,
+        ).fetchone()
+
+        if conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversa não observada na seleção.",
+            )
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                COALESCE(transport, 'unknown') AS transport,
+                port_a,
+                port_b,
+                protocol,
+                COUNT(*)::bigint AS packet_count,
+                COUNT(*) FILTER (WHERE from_a)::bigint AS packets_a_to_b,
+                COUNT(*) FILTER (WHERE NOT from_a)::bigint
+                    AS packets_b_to_a,
+                SUM(wire_length)::bigint AS byte_count,
+                MIN(timestamp)::text AS first_seen,
+                MAX(timestamp)::text AS last_seen,
+                COUNT(*) OVER () AS total_flows
+            FROM (
+                SELECT
+                    p.transport,
+                    p.src_ip = %s::inet AS from_a,
+                    CASE WHEN p.src_ip = %s::inet
+                         THEN p.src_port ELSE p.dst_port END AS port_a,
+                    CASE WHEN p.src_ip = %s::inet
+                         THEN p.dst_port ELSE p.src_port END AS port_b,
+                    COALESCE(p.primary_protocol, 'unknown') AS protocol,
+                    p.wire_length,
+                    p.timestamp
+                FROM packet_summaries p
+                WHERE p.analysis_id = ANY(%s::uuid[])
+                  AND {" AND ".join(conditions)}
+                  AND {pair_condition}
+            ) flows
+            GROUP BY transport, port_a, port_b, protocol
+            ORDER BY
+                packet_count DESC,
+                transport,
+                port_a NULLS LAST,
+                port_b NULLS LAST,
+                protocol COLLATE "C"
+            LIMIT %s OFFSET %s
+            """,
+            [
+                ip_a, ip_a, ip_a,
+                selected_ids, *filter_parameters, ip_a, ip_b,
+                limit + 1, offset,
+            ],
+        ).fetchall()
+
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    total = page[0]["total_flows"] if page else 0
+
+    for row in page:
+        row.pop("total_flows")
+
+    return {
+        "analysis_ids": selected_ids,
+        "filters": filters.as_dict(),
+        "conversation": conversation,
+        "total": total,
+        "items": page,
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+
+@app.get("/communications/graph")
+def get_communication_graph(
+    analysis_ids: list[UUID] = Query(
+        min_length=1,
+        max_length=100,
+    ),
+    address: str | None = Query(default=None, max_length=64),
+    protocol: list[str] = Query(default=[], max_length=20),
+    min_packets: int = Query(default=1, ge=1),
+    max_nodes: int = Query(default=150, ge=2, le=500),
+    max_edges: int = Query(default=1000, ge=1, le=5000),
+):
+    """
+    Nós (IPs) e ligações (conversas) para o grafo. Quando há mais
+    nós do que max_nodes, mantém os IPs com mais pacotes; as ligações
+    são as conversas entre nós mantidos, até max_edges.
+    """
+
+    selected_ids = sorted(set(analysis_ids), key=str)
+    filters = parse_communication_filters(address, protocol, min_packets)
+    cte, parameters = conversations_cte(selected_ids, filters)
+
+    graph_cte = f"""
+        {cte},
+        endpoints AS (
+            SELECT ip_a AS ip, packets_a_to_b AS sent,
+                   packets_b_to_a AS received,
+                   bytes_a_to_b AS bytes_sent,
+                   bytes_b_to_a AS bytes_received
+            FROM conversations
+            UNION ALL
+            SELECT ip_b, packets_b_to_a, packets_a_to_b,
+                   bytes_b_to_a, bytes_a_to_b
+            FROM conversations
+            WHERE ip_b <> ip_a
+        ),
+        nodes AS (
+            SELECT
+                ip,
+                SUM(sent)::bigint AS packets_sent,
+                SUM(received)::bigint AS packets_received,
+                SUM(bytes_sent)::bigint AS bytes_sent,
+                SUM(bytes_received)::bigint AS bytes_received,
+                -- Inclui a conversa de um IP consigo próprio.
+                COUNT(*)::int AS conversation_count
+            FROM endpoints
+            GROUP BY ip
+        ),
+        ranked AS (
+            SELECT
+                *,
+                ROW_NUMBER() OVER (
+                    ORDER BY packets_sent + packets_received DESC, ip
+                ) AS position,
+                COUNT(*) OVER () AS total_nodes
+            FROM nodes
+        ),
+        kept AS (
+            SELECT * FROM ranked WHERE position <= %s
+        )
+    """
+    graph_parameters = [*parameters, max_nodes]
+
+    with connect() as connection:
+        context = communication_context(connection, selected_ids, filters)
+
+        node_rows = connection.execute(
+            f"""
+            WITH {graph_cte}
+            SELECT
+                host(ip) AS ip,
+                packets_sent,
+                packets_received,
+                bytes_sent,
+                bytes_received,
+                conversation_count,
+                total_nodes
+            FROM kept
+            ORDER BY position
+            """,
+            graph_parameters,
+        ).fetchall()
+
+        edge_rows = connection.execute(
+            f"""
+            WITH {graph_cte}
+            SELECT
+                {CONVERSATION_COLUMNS},
+                COUNT(*) OVER () AS total_edges_kept
+            FROM conversations c
+            WHERE c.ip_a IN (SELECT ip FROM kept)
+              AND c.ip_b IN (SELECT ip FROM kept)
+            ORDER BY packet_count DESC, c.ip_a, c.ip_b
+            LIMIT %s
+            """,
+            [*graph_parameters, max_edges],
+        ).fetchall()
+
+        total_edges = connection.execute(
+            f"""
+            WITH {cte}
+            SELECT COUNT(*)::bigint AS total FROM conversations
+            """,
+            parameters,
+        ).fetchone()["total"]
+
+    total_nodes = node_rows[0]["total_nodes"] if node_rows else 0
+    edges_between_kept = (
+        edge_rows[0]["total_edges_kept"] if edge_rows else 0
+    )
+
+    for row in node_rows:
+        row.pop("total_nodes")
+
+    for row in edge_rows:
+        row.pop("total_edges_kept")
+
+    return {
+        **context,
+        "max_nodes": max_nodes,
+        "max_edges": max_edges,
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
+        "nodes_truncated": total_nodes > len(node_rows),
+        "edges_truncated": (
+            total_edges > len(edge_rows)
+        ),
+        "edges_dropped_by_edge_limit": edges_between_kept - len(edge_rows),
+        "nodes": node_rows,
+        "edges": edge_rows,
     }

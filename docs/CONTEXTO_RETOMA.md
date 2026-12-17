@@ -211,6 +211,18 @@ Limitações:
 - Redação neutra: contagens, sem "router" nem "ARP spoofing".
 - Análises anteriores à extração ARP: aviso e "Sem dados ARP".
 
+### Comunicações (fase 1, backend)
+
+- Calculadas a pedido a partir de packet_summaries (funciona com as
+  análises existentes); a tabela communications continua vazia e
+  pode ser removida mais tarde.
+- Uma conversa por par não ordenado de IPs (a < b), com pacotes e
+  bytes nos dois sentidos; pacotes sem IP (ARP, Profinet DCP…)
+  ficam de fora e são contados em packets_without_ip.
+- Filtros: endereço (IP ou rede, em qualquer lado), protocolo,
+  mínimo de pacotes. Detalhe por portas de cada lado e grafo com
+  limite de nós/ligações. Ver docs/checkpoint.md, secção 19.
+
 ### Seleção múltipla
 
 - Uma ou várias capturas.
@@ -339,6 +351,13 @@ GET /modbus/unmatched
 Dispositivos:
 GET /devices?analysis_ids=…&sort=packets|mac|vendor|first_seen|last_seen
 GET /devices/ips?analysis_ids=…&mac=…
+
+Comunicações:
+GET /communications?analysis_ids=…&sort=packets|bytes|first_seen|
+    last_seen|address&address=…&protocol=…&min_packets=…
+GET /communications/flows?analysis_ids=…&a=IP&b=IP&protocol=…
+GET /communications/graph?analysis_ids=…&address=…&protocol=…
+    &min_packets=…&max_nodes=150&max_edges=1000
 
 Seleção múltipla:
 analysis_ids=UUID_1&analysis_ids=UUID_2
@@ -604,8 +623,15 @@ As estatísticas da seleção filtrada foram implementadas em
 2026-12-04 e aprovadas em 2026-12-15; ver docs/checkpoint.md,
 secção 18.
 
-Próximo passo: comunicações/topologia
-(tabela communications existente). Pendente menor no frontend: mensagem própria para
+Comunicações/topologia, decisões aprovadas em 2026-12-15:
+cálculo a pedido a partir de packet_summaries; uma linha por par de
+IPs com os dois sentidos; tráfego sem IP fora do grafo (contado à
+parte); grafo com Cytoscape.js (fase 3). Fase 1 (backend)
+implementada em 2026-12-15, a aguardar aprovação; ver
+docs/checkpoint.md, secção 19.
+
+Próximo passo após aprovação: fase 2 (página "Comunicações" com a
+tabela). Depois, fase 3 (grafo). Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):
@@ -863,7 +889,8 @@ endpoints e páginas atuais da V2.
 
 - Grafo interativo de comunicações, com mínimo de pacotes, filtro
   por IP/rede e ligações de entrada/saída do nó selecionado.
-  A tabela communications já existe na V2, sem utilização.
+  Fase 1 (API de conversas, fluxos e grafo) implementada em
+  2026-12-15; frontend e grafo a seguir.
 
 #### 7. Mapa (Geoplots)
 
