@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, Suspense, lazy, useState } from "react";
 import {
   Alert,
   Box,
@@ -8,6 +8,7 @@ import {
   LinearProgress,
   Paper,
   Stack,
+  Tab,
   Table,
   TableBody,
   TableCell,
@@ -15,6 +16,7 @@ import {
   TableHead,
   TableRow,
   TableSortLabel,
+  Tabs,
   Tooltip,
   Typography,
 } from "@mui/material";
@@ -40,12 +42,16 @@ import {
 } from "./communicationsUtil";
 
 
+// O Cytoscape só é carregado quando o grafo é aberto.
+const CommunicationGraph = lazy(() => import("./CommunicationGraph"));
+
+
 // Página Comunicações.
 //
 // Uma conversa é um par não ordenado de IPs com os dois sentidos:
 // "A" é o menor dos dois endereços (IPv4 antes de IPv6) e "B" o maior.
 // Pacotes sem IP de origem ou de destino ficam de fora e são contados
-// à parte.
+// à parte. Tabela e grafo partilham os filtros.
 
 const PAGE_SIZE = 50;
 const PROTOCOL_CHIPS = 3;
@@ -360,7 +366,7 @@ function ConversationTable({ analysisIds, filters, filterQuery, sort, onSort }) 
 
 export default function CommunicationsPage({ analysisIds }) {
   const [state, setState] = useState(readStateFromUrl);
-  const { sort, filters } = state;
+  const { sort, display, filters } = state;
 
   const filterQuery = filtersKey(filters);
 
@@ -400,16 +406,42 @@ export default function CommunicationsPage({ analysisIds }) {
         onApply={(nextFilters) => update({ filters: nextFilters })}
       />
 
-      {/* A key repõe página e linha expandida quando os filtros
-          ou a ordenação mudam. */}
-      <ConversationTable
-        key={`${filterQuery}#${sort}`}
-        analysisIds={analysisIds}
-        filters={filters}
-        filterQuery={filterQuery}
-        sort={sort}
-        onSort={(nextSort) => update({ sort: nextSort })}
-      />
+      <Tabs
+        value={display}
+        onChange={(_, value) => update({ display: value })}
+        sx={{ mb: 2, borderBottom: 1, borderColor: "divider" }}
+      >
+        <Tab value="table" label="Tabela" />
+        <Tab value="graph" label="Grafo" />
+      </Tabs>
+
+      {display === "table" ? (
+        // A key repõe página e linha expandida quando os filtros
+        // ou a ordenação mudam.
+        <ConversationTable
+          key={`${filterQuery}#${sort}`}
+          analysisIds={analysisIds}
+          filters={filters}
+          filterQuery={filterQuery}
+          sort={sort}
+          onSort={(nextSort) => update({ sort: nextSort })}
+        />
+      ) : (
+        <Suspense
+          fallback={<LinearProgress aria-label="A carregar o grafo" />}
+        >
+          <CommunicationGraph
+            key={filterQuery}
+            analysisIds={analysisIds}
+            filterQuery={filterQuery}
+            protocols={filters.protocols}
+            focusedAddress={filters.address}
+            onFocusAddress={(ip) =>
+              update({ filters: { ...filters, address: ip } })
+            }
+          />
+        </Suspense>
+      )}
     </Container>
   );
 }

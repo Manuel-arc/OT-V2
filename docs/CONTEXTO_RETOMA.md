@@ -232,6 +232,19 @@ Limitações:
   "B → A" abrem a tabela de pacotes filtrada por origem, destino e
   protocolos filtrados. Ver docs/checkpoint.md, secção 20.
 
+### Comunicações (fase 3, grafo)
+
+- Separador "Grafo" na página Comunicações (display=graph), com os
+  mesmos filtros da tabela; Cytoscape.js 3.35.0 (versão fixa),
+  carregado só quando o grafo é aberto.
+- Nó = IP (tamanho pelos pacotes); ligação = conversa (espessura
+  pelos pacotes; seta quando só há tráfego num sentido).
+- Clique num IP ou numa ligação: realce e painel de detalhe (fluxos,
+  links para pacotes, "Mostrar só as conversas deste IP").
+- Limite de IPs escolhido no grafo (50/150/300/500), com aviso
+  quando há IPs ou ligações omitidos. Ver docs/checkpoint.md,
+  secção 21.
+
 ### Seleção múltipla
 
 - Uma ou várias capturas.
@@ -639,9 +652,12 @@ parte); grafo com Cytoscape.js (fase 3). Fase 1 (backend)
 implementada em 2026-12-15 e aprovada em 2026-12-17; ver
 docs/checkpoint.md, secção 19. Fase 2 (frontend, página
 "Comunicações") implementada em 2026-12-17; ver docs/checkpoint.md,
-secção 20.
+secção 20. Fase 3 (grafo com Cytoscape.js) implementada em
+2026-12-17; fases 2 e 3 a aguardar aprovação e commit; ver
+docs/checkpoint.md, secção 21.
 
-Próximo passo: fase 3 (grafo com Cytoscape.js). Pendente menor no frontend: mensagem própria para
+Próximo passo após aprovação: commit das fases 2 e 3 (quando o
+utilizador indicar) e escolha da próxima funcionalidade. Pendente menor no frontend: mensagem própria para
 file_cleanup_status = failed na gestão de capturas.
 
 Outros candidatos (secção 17):

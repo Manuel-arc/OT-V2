@@ -550,3 +550,34 @@ Ramo `feature/devices-page`. A aguardar aprovação.
 - Os links filtram por origem e destino (um sentido de cada vez); a tabela de pacotes não tem filtro "entre A e B".
 - O filtro de endereço não passa para os links: o par já é fixo.
 - Funções de formatação e pedidos repetidas de `DevicesPage.jsx` (padrão atual das páginas).
+
+## 21. Comunicações entre IPs — fase 3, grafo (2026-12-17)
+
+Ramo `feature/devices-page`. A aguardar aprovação.
+
+### Alterações
+
+- Dependência `cytoscape` 3.35.0 com versão fixa (`--save-exact`); a 3.35.1 tinha 8 dias e não foi usada. `npm audit --omit=dev`: 0 vulnerabilidades.
+- Reorganização da página Comunicações:
+  - `frontend/src/communicationsUtil.js` (novo): formatação, estado no endereço (agora também `display`), URLs da API e da tabela de pacotes, `useApi()`.
+  - `frontend/src/CommunicationParts.jsx` (novo): barra de filtros, paginação, erro, links por sentido e fluxos de uma conversa (com modo compacto para o painel do grafo).
+  - `frontend/src/CommunicationsPage.jsx`: separadores "Tabela" e "Grafo" com os mesmos filtros; a barra de filtros é reposta quando os filtros mudam fora dela.
+- `frontend/src/CommunicationGraph.jsx` (novo, carregado à parte com `lazy()`; o Cytoscape fica num ficheiro próprio do build):
+  - Dados de `/communications/graph` com os filtros aplicados; limite de IPs escolhido no grafo (50, 150, 300, 500).
+  - Nó = IP, tamanho pelos pacotes enviados + recebidos; ligação = conversa, espessura pelos pacotes (escalas logarítmicas). Seta apenas quando só há tráfego num sentido, apontada para o destino desse sentido.
+  - Organização `cose`, ajuste à janela com aproximação máxima de 1,3 (grafos pequenos); botões "Ajustar à janela" e "Reorganizar".
+  - Clique num IP: realça o IP e os vizinhos; painel com pacotes e bytes enviados/recebidos, número de conversas (e quantas estão visíveis), links para pacotes enviados/recebidos e "Mostrar só as conversas deste IP" (aplica o filtro de endereço). Clique numa ligação: painel com os dois sentidos, tempos, links e fluxos. Clique no fundo: limpa.
+  - Avisos de IPs omitidos pelo limite de nós e de ligações omitidas pelo limite de ligações.
+
+### Testes
+
+- `npm run lint` e `npm run build` sem erros.
+- Chromium sem interface (via CDP, cliques reais do rato), seleção de 3 capturas: 9 IPs e 7 conversas iguais à API; setas só nas 4 conversas de sentido único e no sentido certo; clique em 192.0.2.10 mostra 13 / 8 pacotes e 6 conversas (soma da referência e da captura ARP); clique na ligação Modbus com `protocol=modbus` mostra 140 / 141 e o fluxo tcp 502 ↔ 2582; "Mostrar só as conversas deste IP" atualiza o endereço, a barra de filtros e o grafo (2 IPs).
+- Separador "Tabela" verificado de novo após a reorganização (filtros do endereço, linha expandida e links).
+
+### Limites
+
+- O aviso de truncagem não foi visto no navegador (as capturas atuais têm no máximo 9 IPs); a truncagem da API está coberta pelo validador da fase 1.
+- A organização `cose` é aleatória: a posição dos nós muda em cada carregamento e não tem significado.
+- Sem medição de desempenho com 500 IPs / 5000 ligações.
+- Sem exportação de imagem do grafo (exportação adiada).
